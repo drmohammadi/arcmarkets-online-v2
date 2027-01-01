@@ -13,6 +13,7 @@ import {
 import { WagmiProvider, createConfig, http, fallback } from 'wagmi';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getConfiguredChains } from './chains';
+import { NetworkProvider } from './networkContext';
 import { isRateLimit } from './rpcQueue';
 
 /**
@@ -162,7 +163,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <WagmiProvider config={wagmiConfig}>
       <QueryClientProvider client={queryClient}>
-        <RainbowKitProvider>{children}</RainbowKitProvider>
+        {/* Inside the query client: switching networks removes cached queries. */}
+        <NetworkProvider>
+          <RainbowKitProvider>{children}</RainbowKitProvider>
+        </NetworkProvider>
       </QueryClientProvider>
     </WagmiProvider>
   );

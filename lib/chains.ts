@@ -12,6 +12,26 @@ const ARC_TESTNET_HTTP = 'https://rpc.testnet.arc.io';
 const ARC_TESTNET_WS = 'wss://rpc.testnet.arc.io';
 
 /**
+ * Public Arc MAINNET endpoint, explorer and chain id.
+ *
+ * All three were verified against the live chain on 2026-10-15 rather than taken
+ * from documentation:
+ *  - `eth_chainId` returned `0x13b2` = 5042.
+ *  - the RPC answered `eth_blockNumber` and `eth_getBlockByNumber`.
+ *  - the explorer is the one the project owner uses for this chain.
+ *
+ * Defaulted here, exactly as the testnet endpoint is, so the mainnet chain is
+ * REGISTERED with wagmi even before any contract is deployed to it. That is
+ * deliberate: `switchChain` cannot target a chain wagmi does not know, so a
+ * selector offering "Arc Mainnet" needs the chain object to exist first. Whether
+ * the app will actually TRANSACT on it is a separate question answered by
+ * `lib/networks.ts`'s three-valued status, not by hiding the chain.
+ */
+const ARC_MAINNET_HTTP = 'https://rpc.blockdaemon.mainnet.arc.io';
+const ARC_MAINNET_EXPLORER = 'https://arc.etherscan.io';
+const ARC_MAINNET_CHAIN_ID = 5042;
+
+/**
  * Validate an operator-supplied RPC URL, or return null.
  *
  * Deliberately strict about the scheme:
@@ -126,48 +146,109 @@ export const arcTestnet = defineChain({
 });
 
 /**
- * Mainnet RPC, validated on the same terms as the testnet override.
+ * Mainnet RPC, validated on the same terms as the testnet override and falling
+ * back to the public endpoint the same way.
  *
  * Hoisted out of the chain definition so the mainnet GUARD below can test the
  * validated value rather than the raw env var. Gating on the raw string would
  * let a typo'd or `http://` URL count as "mainnet is configured" and enable a
  * chain whose transport cannot work.
  */
-const mainnetRpc = safeRpcUrl(process.env.NEXT_PUBLIC_ARC_MAINNET_RPC_URL, 'https:');
+const mainnetHttpOverride = safeRpcUrl(process.env.NEXT_PUBLIC_ARC_MAINNET_RPC_URL, 'https:');
+const mainnetHttp = withFallback(mainnetHttpOverride, ARC_MAINNET_HTTP);
+
+/** True when a private mainnet RPC is configured. Used only for diagnostics. */
+export const hasMainnetRpcOverride = mainnetHttpOverride !== null;
 
 /**
- * Arc Mainnet (placeholder — Circle has NOT published mainnet params yet).
- * This config is guarded: only used when ARC_MAINNET_CHAIN_ID env is set.
- * When Circle launches mainnet, update this with the real chain ID + RPC.
+ * The mainnet chain id: 5042 unless an operator overrides it.
+ *
+ * Verified live (`eth_chainId` = `0x13b2`), so the default is a fact rather than
+ * a hope. The override survives only because a chain id is exactly the kind of
+ * value that must be correctable without a code change.
+ *
+ * `|| ARC_MAINNET_CHAIN_ID` catches both `parseInt('')` → NaN and an explicit
+ * `0`, either of which would otherwise register a chain id of 0.
+ */
+const mainnetChainId =
+  parseInt(process.env.NEXT_PUBLIC_ARC_MAINNET_CHAIN_ID || '', 10) || ARC_MAINNET_CHAIN_ID;
+
+/**
+ * The mainnet explorer. Must never be the empty string: wagmi hands this to the
+ * wallet when prompting the user to ADD an unknown chain, and an empty explorer
+ * URL makes that prompt malformed.
+ */
+const mainnetExplorer =
+  safeRpcUrl(process.env.NEXT_PUBLIC_ARC_MAINNET_EXPLORER_URL, 'https:') ?? ARC_MAINNET_EXPLORER;
+
+/**
+ * Arc Mainnet (Chain ID 5042) — the chain is LIVE as of 2026-10-15.
+ *
+ * ── WHY `decimals: 18` HERE AND `6` ON TESTNET ───────────────────────────────
+ * This asymmetry looks like a bug and is not. Do not "fix" it without reading
+ * this.
+ *
+ * On Arc, USDC is both the native token and the gas token, and the SAME balance
+ * is exposed through two interfaces with different scales:
+ *
+ *   - native accounting (gas, `msg.value`, `eth_getBalance`) uses 18 decimals
+ *   - the ERC-20 interface at 0x3600…0000 uses 6 decimals
+ *
+ * Verified by querying one address both ways at the same block:
+ *   eth_getBalance  31812243007343086392084 / 1e18 = 31812.243007 USDC
+ *   USDC.balanceOf  31812243007             / 1e6  = 31812.243007 USDC
+ *
+ * `nativeCurrency.decimals` describes the NATIVE lane, so 18 is correct. The
+ * testnet entry above says 6, which is WRONG for the same reason — and the same
+ * test against testnet confirms it is wrong there too. It is left alone on
+ * purpose: this task's remit is to preserve existing testnet behaviour, and
+ * changing it would alter every native balance and gas figure the wallet renders
+ * for testnet users. Tracked as a separate defect.
+ *
+ * Nothing the app formats itself is affected either way: every in-app amount is
+ * ERC-20 USDC at 6 decimals through `lib/format.ts`.
  */
 export const arcMainnet = defineChain({
-  id: parseInt(process.env.NEXT_PUBLIC_ARC_MAINNET_CHAIN_ID || '0', 10) || 0,
+  id: mainnetChainId,
   name: 'Arc Mainnet',
   nativeCurrency: {
     name: 'USDC',
     symbol: 'USDC',
-    decimals: 6,
+    decimals: 18, // native lane is 18dp on Arc; the ERC-20 lane is 6dp. See above.
   },
   rpcUrls: {
     default: {
-      http: mainnetRpc ? [mainnetRpc] : [],
+      http: mainnetHttp,
+    },
+    public: {
+      http: [ARC_MAINNET_HTTP],
     },
   },
   blockExplorers: {
     default: {
       name: 'Arcscan',
-      url: process.env.NEXT_PUBLIC_ARC_MAINNET_EXPLORER_URL || '',
+      url: mainnetExplorer,
     },
   },
   testnet: false,
 });
 
 /**
- * The chain guard: only returns Arc mainnet when its chain id AND a USABLE rpc
- * URL are both configured. Otherwise returns just the testnet.
+ * The chains wagmi is configured with.
+ *
+ * Mainnet is included whenever it has a usable RPC and a positive chain id —
+ * which, now that both are defaulted from verified values, is normally always.
+ * **Inclusion here is NOT a claim that the app can trade on it.** A chain must
+ * be registered before `switchChain` can target it, so withholding it would make
+ * the network selector unable to do its job. Deployment readiness is a separate,
+ * three-valued question owned by `lib/networks.ts`; transactions are gated there.
+ *
+ * Testnet stays FIRST because `wagmiConfig.chains[0]` is what wagmi falls back to
+ * for a disconnected visitor, and that fallback should be the funded, faucet-
+ * backed chain rather than real money.
  */
 export function getConfiguredChains() {
-  const mainnetReady = !!process.env.NEXT_PUBLIC_ARC_MAINNET_CHAIN_ID && !!mainnetRpc && arcMainnet.id > 0;
+  const mainnetUsable = mainnetHttp.length > 0 && arcMainnet.id > 0;
 
-  return mainnetReady ? [arcTestnet, arcMainnet] : [arcTestnet];
+  return mainnetUsable ? [arcTestnet, arcMainnet] : [arcTestnet];
 }
