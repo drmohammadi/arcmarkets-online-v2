@@ -44,6 +44,7 @@
 import type { PoolClient } from 'pg';
 import type { MarketCreatedRow, MarketResolvedRow } from '../indexer/decode';
 import type { EventKind, PoolState } from '../indexer/replay';
+import { DEFAULT_NETWORK_KEY, type NetworkKey } from '../networks';
 import { getPool } from './pool';
 
 /**
@@ -289,10 +290,11 @@ function toStateRow(raw: RawStateRow): IndexerStateRow {
 export async function ensureIndexerState(
   chainId: number,
   factory: string,
-  startBlock: bigint
+  startBlock: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<void> {
   const wanted = factory.toLowerCase();
-  const res = await getPool().query<{
+  const res = await getPool(network).query<{
     factory_address: string;
     start_block: string;
     last_indexed_block: string;
@@ -311,7 +313,7 @@ export async function ensureIndexerState(
         'clear this chain\'s indexed rows deliberately before re-pointing it'
     );
   }
-  await reconcileStartBlock(chainId, startBlock, toBigInt(row.start_block));
+  await reconcileStartBlock(chainId, startBlock, toBigInt(row.start_block), network);
 }
 
 /**
@@ -341,7 +343,8 @@ export async function ensureIndexerState(
 async function reconcileStartBlock(
   chainId: number,
   configured: bigint,
-  stored: bigint
+  stored: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<void> {
   if (configured === stored) return;
 
@@ -354,7 +357,7 @@ async function reconcileStartBlock(
     return;
   }
 
-  const res = await getPool().query<{ last_indexed_block: string }>(
+  const res = await getPool(network).query<{ last_indexed_block: string }>(
     `UPDATE indexer_state
         SET start_block = $2,
             last_indexed_block =
@@ -404,12 +407,13 @@ async function reconcileStartBlock(
 export async function acquireLease(
   chainId: number,
   owner: string,
-  seconds: number
+  seconds: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<IndexerStateRow | null> {
   // A garbage interval would either be rejected by Postgres or, worse, produce
   // a lease that never expires. Bound it here.
   const secs = Number.isFinite(seconds) ? Math.min(3600, Math.max(1, Math.floor(seconds))) : 60;
-  const res = await getPool().query<RawStateRow>(
+  const res = await getPool(network).query<RawStateRow>(
     `UPDATE indexer_state
         SET lease_until = now() + make_interval(secs => $3::double precision),
             lease_owner = $2,
@@ -421,7 +425,7 @@ export async function acquireLease(
   );
   const row = res.rows[0];
   if (row) return toStateRow(row);
-  const exists = await getPool().query(
+  const exists = await getPool(network).query(
     'SELECT 1 FROM indexer_state WHERE chain_id = $1',
     [chainId]
   );
@@ -441,8 +445,12 @@ export async function acquireLease(
  * release the lease of the run that legitimately took over from it, which would
  * let a third run start alongside that one.
  */
-export async function releaseLease(chainId: number, owner: string): Promise<void> {
-  await getPool().query(
+export async function releaseLease(
+  chainId: number,
+  owner: string,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<void> {
+  await getPool(network).query(
     `UPDATE indexer_state
         SET lease_until = NULL, lease_owner = NULL, updated_at = now()
       WHERE chain_id = $1 AND lease_owner = $2`,
@@ -451,8 +459,11 @@ export async function releaseLease(chainId: number, owner: string): Promise<void
 }
 
 /** This chain's state, or null when it has never been indexed. */
-export async function readIndexerState(chainId: number): Promise<IndexerStateRow | null> {
-  const res = await getPool().query<RawStateRow>(
+export async function readIndexerState(
+  chainId: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<IndexerStateRow | null> {
+  const res = await getPool(network).query<RawStateRow>(
     `SELECT ${STATE_COLUMNS} FROM indexer_state WHERE chain_id = $1`,
     [chainId]
   );
@@ -507,8 +518,12 @@ export async function commitCheckpoint(
  * `stalled`. Runs on the pool, not on a transaction client, because the error
  * must survive the rollback of the transaction that failed.
  */
-export async function recordError(chainId: number, message: string | null): Promise<void> {
-  await getPool().query(
+export async function recordError(
+  chainId: number,
+  message: string | null,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<void> {
+  await getPool(network).query(
     `UPDATE indexer_state
         SET last_error = $2, last_tick_at = now(), updated_at = now()
       WHERE chain_id = $1`,
@@ -566,8 +581,12 @@ export async function resetCheckpoint(
  * it a smaller value WOULD lower the ceiling. It runs under the run lease, so
  * there is no read-modify-write race to lose.
  */
-export async function saveAcceptedChunk(chainId: number, chunk: bigint): Promise<void> {
-  await getPool().query(
+export async function saveAcceptedChunk(
+  chainId: number,
+  chunk: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<void> {
+  await getPool(network).query(
     `UPDATE indexer_state
         SET accepted_chunk = $2, updated_at = now()
       WHERE chain_id = $1`,
@@ -611,8 +630,12 @@ export async function upsertBlocks(
 }
 
 /** The stored hash of one block, or null when we have never indexed it. */
-export async function getBlockHash(chainId: number, blockNumber: bigint): Promise<string | null> {
-  const res = await getPool().query<{ block_hash: string }>(
+export async function getBlockHash(
+  chainId: number,
+  blockNumber: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<string | null> {
+  const res = await getPool(network).query<{ block_hash: string }>(
     'SELECT block_hash FROM blocks WHERE chain_id = $1 AND block_number = $2',
     [chainId, blockNumber.toString()]
   );
@@ -652,9 +675,10 @@ function toBlockRow(raw: RawBlockRow): BlockRow {
 export async function knownBlockHeaders(
   chainId: number,
   fromBlock: bigint,
-  toBlock: bigint
+  toBlock: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<Map<string, BlockRow>> {
-  const res = await getPool().query<RawBlockRow>(
+  const res = await getPool(network).query<RawBlockRow>(
     `SELECT block_number, block_hash, block_time
        FROM blocks
       WHERE chain_id = $1 AND block_number >= $2 AND block_number <= $3`,
@@ -682,10 +706,11 @@ export async function knownBlockHeaders(
 export async function blocksAtOrBelow(
   chainId: number,
   upperBlock: bigint,
-  limit: number
+  limit: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<BlockRow[]> {
   const rows = Number.isFinite(limit) ? Math.min(4096, Math.max(1, Math.floor(limit))) : 1;
-  const res = await getPool().query<RawBlockRow>(
+  const res = await getPool(network).query<RawBlockRow>(
     `SELECT block_number, block_hash, block_time
        FROM blocks
       WHERE chain_id = $1 AND block_number <= $2
@@ -909,8 +934,11 @@ export async function insertMarketEvents(
  * address, and `market_events.question_id` is what the chart queries. Addresses
  * are lowercased on both write and read so the map cannot miss on casing.
  */
-export async function questionIdByFpmm(chainId: number): Promise<Map<string, bigint>> {
-  const res = await getPool().query<{ fpmm: string; question_id: string }>(
+export async function questionIdByFpmm(
+  chainId: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<Map<string, bigint>> {
+  const res = await getPool(network).query<{ fpmm: string; question_id: string }>(
     'SELECT fpmm, question_id FROM markets WHERE chain_id = $1',
     [chainId]
   );
@@ -952,10 +980,11 @@ export async function questionIdByFpmm(chainId: number): Promise<Map<string, big
 export async function latestReplayState(
   chainId: number,
   questionId: bigint,
-  belowBlock?: bigint
+  belowBlock?: bigint,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<PoolState | null> {
   const bound = typeof belowBlock === 'bigint' ? belowBlock : MAX_BIGINT;
-  const res = await getPool().query<{
+  const res = await getPool(network).query<{
     reserve_yes: string;
     reserve_no: string;
     total_supply: string;
@@ -1025,6 +1054,12 @@ export async function truncateAbove(
  */
 export interface ChartQueryArgs {
   chainId: number;
+  /**
+   * Which database to read. Optional, defaulting to testnet, so existing callers
+   * keep their meaning — but a caller serving a resolved network MUST pass it, or
+   * the query runs against the testnet pool and returns another chain's data.
+   */
+  network?: NetworkKey;
   questionId: bigint;
   /** Inclusive window, unix seconds. */
   fromSec: number;
@@ -1075,13 +1110,14 @@ export interface ChartRow {
  * number that needs no conversion.
  */
 export async function selectChartRows(args: ChartQueryArgs): Promise<ChartRow[]> {
+  const network = args.network ?? DEFAULT_NETWORK_KEY;
   // Defensive rather than trusting: a zero or negative step would be a division
   // by zero in the bucket expression, and a non-integer limit is refused by
   // Postgres outright. Both are impossible through `lib/chart/buckets.ts`; this
   // costs nothing and means a future caller cannot make the query fail.
   const step = Number.isSafeInteger(args.stepSec) && args.stepSec >= 1 ? args.stepSec : 60;
   const rows = Number.isSafeInteger(args.limit) && args.limit >= 1 ? args.limit : 300;
-  const res = await getPool().query<{ bucket: string; yes_bps: number }>(
+  const res = await getPool(network).query<{ bucket: string; yes_bps: number }>(
     `SELECT bucket, yes_bps FROM (
        SELECT DISTINCT ON (bucket)
               (floor(extract(epoch FROM block_time) / $5::bigint) * $5::bigint)::bigint AS bucket,
@@ -1134,6 +1170,8 @@ export interface LedgerTradeRow {
 
 export interface LedgerQueryArgs {
   chainId: number;
+  /** Which database to read. See `ChartQueryArgs.network`. */
+  network?: NetworkKey;
   /** Hard cap on rows. The caller asks for one more than it wants, to detect truncation. */
   limit: number;
 }
@@ -1156,9 +1194,10 @@ export interface LedgerQueryArgs {
  * caller reports `partial` rather than silently showing wrong PnL.
  */
 export async function selectLedgerTrades(args: LedgerQueryArgs): Promise<LedgerTradeRow[]> {
+  const network = args.network ?? DEFAULT_NETWORK_KEY;
   const rows = Number.isSafeInteger(args.limit) && args.limit >= 1 ? args.limit : 5000;
 
-  const res = await getPool().query<{
+  const res = await getPool(network).query<{
     block_number: string;
     log_index: number;
     fpmm: string;
@@ -1226,8 +1265,11 @@ export interface MarketPayoutRow {
  * resolution check stays on RPC: a market that resolved since the last tick is
  * resolved on chain and not yet here, and only the chain can say so.
  */
-export async function selectMarketPayouts(chainId: number): Promise<MarketPayoutRow[]> {
-  const res = await getPool().query<{
+export async function selectMarketPayouts(
+  chainId: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<MarketPayoutRow[]> {
+  const res = await getPool(network).query<{
     question_id: string;
     condition_id: string;
     resolved: boolean;
@@ -1273,12 +1315,16 @@ const NONCE_SWEEP_LIMIT = 200;
  * separate statement and its failure is not fatal — a nonce that was issued but
  * whose housekeeping failed is still perfectly usable.
  */
-export async function issueAdminNonce(nonce: string, ttlSeconds: number): Promise<Date> {
+export async function issueAdminNonce(
+  nonce: string,
+  ttlSeconds: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<Date> {
   const ttl = Math.min(
     MAX_NONCE_TTL_SECONDS,
     Math.max(MIN_NONCE_TTL_SECONDS, Math.floor(ttlSeconds))
   );
-  const res = await getPool().query<{ expires_at: Date }>(
+  const res = await getPool(network).query<{ expires_at: Date }>(
     `INSERT INTO admin_nonces (nonce, expires_at)
           VALUES ($1, now() + make_interval(secs => $2::double precision))
      ON CONFLICT (nonce) DO NOTHING
@@ -1292,7 +1338,7 @@ export async function issueAdminNonce(nonce: string, ttlSeconds: number): Promis
   }
 
   try {
-    await getPool().query(
+    await getPool(network).query(
       `DELETE FROM admin_nonces
              WHERE nonce IN (
                SELECT nonce FROM admin_nonces WHERE expires_at < now() LIMIT $1
@@ -1318,9 +1364,12 @@ export async function issueAdminNonce(nonce: string, ttlSeconds: number): Promis
  * Expiry is compared against the DATABASE's now(), never a client clock or even
  * this process's clock — the value being checked was minted by the same clock.
  */
-export async function consumeAdminNonce(nonce: string): Promise<boolean> {
+export async function consumeAdminNonce(
+  nonce: string,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<boolean> {
   if (typeof nonce !== 'string' || nonce.length === 0 || nonce.length > 256) return false;
-  const res = await getPool().query(
+  const res = await getPool(network).query(
     `UPDATE admin_nonces
         SET used_at = now()
       WHERE nonce = $1 AND used_at IS NULL AND expires_at > now()
@@ -1331,8 +1380,11 @@ export async function consumeAdminNonce(nonce: string): Promise<boolean> {
 }
 
 /** Every market removed from the app on this chain. */
-export async function selectDeletedMarkets(chainId: number): Promise<bigint[]> {
-  const res = await getPool().query<{ question_id: string }>(
+export async function selectDeletedMarkets(
+  chainId: number,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<bigint[]> {
+  const res = await getPool(network).query<{ question_id: string }>(
     `SELECT question_id
        FROM market_admin_flags
       WHERE chain_id = $1 AND deleted

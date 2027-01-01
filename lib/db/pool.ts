@@ -1,21 +1,36 @@
 /**
- * The indexer's one Postgres pool, and the transaction helper every multi-write
- * path goes through.
+ * The indexer's Postgres pools, and the transaction helper every multi-write path
+ * goes through.
  *
- * THE POOL IS A MODULE-SCOPED SINGLETON, BUILT LAZILY. Both halves matter:
+ * ── ONE POOL PER NETWORK ─────────────────────────────────────────────────────
+ * `getPool()` returns the pool for a `NetworkKey`, defaulting to testnet. Testnet
+ * and mainnet point at SEPARATE DATABASES (different env vars, enforced by an
+ * identity guard in `lib/indexer/config.ts`), so there is nothing shared between
+ * them at this layer and no query can accidentally span both.
  *
+ * The default argument is what keeps this change invisible to the ~50 existing
+ * call sites: `getPool()`, `withTx(fn)` and `ensurePoolReachable()` still mean
+ * testnet, exactly as before. Only code that has deliberately resolved a network
+ * passes a key.
+ *
+ * ── POOLS ARE MODULE-SCOPED AND BUILT LAZILY. BOTH HALVES MATTER. ────────────
  *  - Module-scoped, so a warm serverless instance reuses its TCP+TLS
  *    connections. A pool created per request would pay a fresh TLS handshake to
  *    Neon on every chart load, which is most of the latency of a cheap query.
  *  - Built on FIRST CALL, never at import time. Nothing here reads
  *    `process.env` or calls `getIndexerConfig()` while the module is being
- *    evaluated, because `getIndexerConfig()` throws when `DATABASE_URL` is
- *    unset and `next build` imports every route module: a module-scope call
- *    would turn a missing env var into a failed build instead of a failed
+ *    evaluated, because `getIndexerConfig()` throws when the network's database
+ *    URL is unset and `next build` imports every route module: a module-scope
+ *    call would turn a missing env var into a failed build instead of a failed
  *    request. Same rule `lib/indexer/config.ts` documents for itself.
+ *
+ * This matters MORE now than it did with one network. `MAINNET_DATABASE_URL` is
+ * expected to be unset until the owner creates that database, so a module-scope
+ * mainnet config read would fail the build of a perfectly healthy testnet app.
  *
  * `max: 3` — Neon's pooler is generous per connection but a serverless fleet
  * multiplies clients by instance count, so the per-instance number stays small.
+ * It is per network, so a deployment serving both opens at most 6.
  * `idleTimeoutMillis` / `connectionTimeoutMillis` are both 10s: a frozen
  * instance should drop its sockets rather than hold them, and a request that
  * cannot get a connection in 10s should fail while the caller can still
@@ -31,6 +46,7 @@
 
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { getIndexerConfig } from '../indexer/config';
+import { DEFAULT_NETWORK_KEY, type NetworkKey } from '../networks';
 
 const MAX_CLIENTS = 3;
 const IDLE_TIMEOUT_MS = 10_000;
@@ -44,7 +60,8 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const COLD_START_BACKOFF_MS: readonly number[] = [250, 1000];
 const COLD_START_BUDGET_MS = 12_000;
 
-let pool: Pool | null = null;
+/** One pool per network, created on first use. See the header. */
+const pools = new Map<NetworkKey, Pool>();
 
 /**
  * The query string of a Postgres URL, or '' when it has none.
@@ -80,7 +97,9 @@ function queryStringOf(connectionString: string): string {
  * a managed provider. A caller that genuinely wants plaintext (a local
  * database) says so in the URL with `sslmode=disable`.
  *
- * Exported so the decision is unit-testable without a database.
+ * Applied per network without change: both databases are Neon endpoints reached
+ * over TLS, and the same `sslmode` reasoning holds for each. Exported so the
+ * decision is unit-testable without a database.
  */
 export function sslConfigFor(connectionString: string): { rejectUnauthorized: true } | undefined {
   const params = new URLSearchParams(queryStringOf(connectionString));
@@ -94,15 +113,22 @@ export function sslConfigFor(connectionString: string): { rejectUnauthorized: tr
 }
 
 /**
- * The pool, created on first use.
+ * The pool for a network, created on first use.
  *
- * `getIndexerConfig()` is called here rather than at module scope — see the
- * header. It throws on a missing `DATABASE_URL`, which is the right failure at
- * request time and the wrong one at build time.
+ * `getIndexerConfig(key)` is called here rather than at module scope — see the
+ * header. It throws on a missing database URL for that network, which is the
+ * right failure at request time and the wrong one at build time.
+ *
+ * A key whose database URL is unset THROWS. Callers that must handle that
+ * gracefully (the mainnet routes, until that database exists) check
+ * `isNetworkConfigured(key)` in `lib/indexer/networks.ts` BEFORE calling in, and
+ * return a clean 503. Never let this throw reach a user as a 500.
  */
-export function getPool(): Pool {
-  if (pool) return pool;
-  const { databaseUrl } = getIndexerConfig();
+export function getPool(key: NetworkKey = DEFAULT_NETWORK_KEY): Pool {
+  const existing = pools.get(key);
+  if (existing) return existing;
+
+  const { databaseUrl } = getIndexerConfig(key);
   const ssl = sslConfigFor(databaseUrl);
   const config: PoolConfig = {
     connectionString: databaseUrl,
@@ -120,16 +146,19 @@ export function getPool(): Pool {
   // take down the whole serverless instance for a connection nobody was using.
   // Log it and let the pool replace the client. The message never contains the
   // connection string.
+  //
+  // The network is named in the log line: with two pools in one process, an
+  // unlabelled socket error would not say which database went away.
   created.on('error', (err: Error) => {
-    console.error('pg pool: idle client error:', err.message);
+    console.error(`pg pool [${key}]: idle client error:`, err.message);
   });
-  pool = created;
+  pools.set(key, created);
   return created;
 }
 
 /**
- * Wait for the database to be REACHABLE, retrying the connect — and only the
- * connect — on a bounded budget. Call it once before the queries of a request.
+ * Wait for a network's database to be REACHABLE, retrying the connect — and only
+ * the connect — on a bounded budget. Call it once before the queries of a request.
  *
  * WHY THIS EXISTS. Cron runs DAILY (per-minute cron would keep Neon's compute
  * awake and exhaust the free tier's 100 CU-hours/month, suspending the database
@@ -184,9 +213,9 @@ export function getPool(): Pool {
  * Throws the last error when the budget is spent. Callers degrade on it; they
  * must not translate it into a 5xx on the chart path.
  */
-export async function ensurePoolReachable(): Promise<void> {
+export async function ensurePoolReachable(key: NetworkKey = DEFAULT_NETWORK_KEY): Promise<void> {
   const started = Date.now();
-  const db = getPool();
+  const db = getPool(key);
   let lastError: unknown;
 
   for (let attempt = 0; ; attempt += 1) {
@@ -201,7 +230,7 @@ export async function ensurePoolReachable(): Promise<void> {
       const backoff = COLD_START_BACKOFF_MS[attempt];
       if (backoff === undefined || Date.now() - started >= COLD_START_BUDGET_MS) break;
       console.warn(
-        `pg pool: connect attempt ${attempt + 1} failed (${
+        `pg pool [${key}]: connect attempt ${attempt + 1} failed (${
           err instanceof Error ? err.message : 'unknown error'
         }); retrying in ${backoff}ms — a suspended Neon endpoint is expected here`
       );
@@ -222,13 +251,20 @@ export async function ensurePoolReachable(): Promise<void> {
  * markets, resolutions, events, checkpoint — or none of it, so the checkpoint
  * can never run ahead of the rows it claims to cover.
  *
+ * The network is the SECOND, OPTIONAL parameter, so the ~40 existing one-argument
+ * calls keep meaning testnet exactly as before. A caller that has resolved a
+ * network passes it explicitly.
+ *
  * The ROLLBACK is guarded because the likeliest cause of a mid-transaction
  * failure is a dropped connection, and then ROLLBACK rejects too; an unguarded
  * one would replace the error the caller actually needs with a secondary
  * failure. Postgres discards an aborted transaction on disconnect anyway.
  */
-export async function withTx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
-  const client = await getPool().connect();
+export async function withTx<T>(
+  fn: (c: PoolClient) => Promise<T>,
+  key: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<T> {
+  const client = await getPool(key).connect();
   try {
     await client.query('BEGIN');
     try {
@@ -249,15 +285,26 @@ export async function withTx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
 }
 
 /**
- * Close the pool and forget it.
+ * Close every pool and forget them.
  *
- * NOT for the request path — a serverless function should leave its pool warm
+ * NOT for the request path — a serverless function should leave its pools warm
  * for the next invocation. This exists for one-shot processes (the local e2e
  * script, the test suite) where an open pool keeps the event loop alive and the
  * process never exits.
+ *
+ * Closes ALL networks, because a one-shot process that opened a mainnet pool
+ * needs it closed too, and a caller tearing down would otherwise have to know
+ * which networks had been touched. Failures are collected rather than thrown
+ * mid-loop, so one unreachable pool cannot leave the others open.
  */
 export async function closePool(): Promise<void> {
-  const current = pool;
-  pool = null;
-  if (current) await current.end();
+  const open = [...pools.entries()];
+  pools.clear();
+
+  const results = await Promise.allSettled(open.map(([, pool]) => pool.end()));
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      console.error('closing a pool failed:', result.reason);
+    }
+  }
 }
