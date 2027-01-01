@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parseEventLogs } from 'viem';
 import {
   useAccount,
-  useChainId,
   usePublicClient,
   useReadContract,
   useWriteContract,
@@ -29,6 +28,9 @@ import {
   byteLength,
   validateMetadataFields,
 } from '@/lib/metadataFields';
+import { useNetwork, useWalletChainMatch } from '@/lib/networkContext';
+import { shouldShowFaucet } from '@/lib/networks';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from '@/components/NetworkTxNotice';
 
 /** The contract limits are in BYTES, not characters. */
 const MAX_QUESTION_BYTES = 256;
@@ -46,12 +48,15 @@ interface OutcomeDraft {
 
 export default function AdminPage() {
   const { address } = useAccount();
-  const chainId = useChainId();
+  // Selected network: addresses, reads and the signing chain all come from it.
+  const { network, chainId } = useNetwork();
+  const { canTransact } = useWalletChainMatch();
   const deployment = getDeployment(chainId);
-  const publicClient = usePublicClient();
+  const publicClient = usePublicClient({ chainId });
   const queryClient = useQueryClient();
 
   const { data: owner } = useReadContract({
+    chainId,
     address: deployment?.marketFactory as `0x${string}` | undefined,
     abi: marketFactoryAbi,
     functionName: 'owner',
@@ -71,6 +76,7 @@ export default function AdminPage() {
    * disabled by an RPC hiccup.
    */
   const { data: factoryPaused } = useReadContract({
+    chainId,
     address: deployment?.marketFactory as `0x${string}` | undefined,
     abi: marketFactoryAbi,
     functionName: 'paused',
@@ -258,6 +264,10 @@ export default function AdminPage() {
   async function handleCreate() {
     setError('');
     setNotice('');
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
 
     if (!deployment?.marketFactory) {
       setError('No factory deployed on this network.');
@@ -328,6 +338,7 @@ export default function AdminPage() {
         );
 
         const hash = await writeContractAsync({
+          chainId,
           address: deployment.marketFactory as `0x${string}`,
           abi: marketFactoryAbi,
           functionName: 'createMarket',
@@ -411,12 +422,14 @@ export default function AdminPage() {
     const hash =
       ids.length === 1
         ? await writeContractAsync({
+            chainId,
             address: metadataRegistry,
             abi: marketMetadataAbi,
             functionName: 'setMetadata',
             args: [ids[0], meta.description, images[0] ?? '', meta.resolutionSource],
           })
         : await writeContractAsync({
+            chainId,
             address: metadataRegistry,
             abi: marketMetadataAbi,
             functionName: 'setMetadataBatch',
@@ -435,10 +448,15 @@ export default function AdminPage() {
     if (!deployment?.marketFactory) return;
     setError('');
     setNotice('');
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     const payouts: [bigint, bigint] = yesWins ? [BigInt(1), BigInt(0)] : [BigInt(0), BigInt(1)];
     setBusy(true);
     try {
       const hash = await writeContractAsync({
+        chainId,
         address: deployment.marketFactory as `0x${string}`,
         abi: marketFactoryAbi,
         functionName: 'resolveMarket',
@@ -456,12 +474,17 @@ export default function AdminPage() {
   }
 
   async function handleFaucet() {
-    if (!deployment?.collateralToken || !deployment.isMockUSDC) return;
+    if (!deployment?.collateralToken || !shouldShowFaucet(network)) return;
     setError('');
     setNotice('');
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     setBusy(true);
     try {
       const hash = await writeContractAsync({
+        chainId,
         address: deployment.collateralToken as `0x${string}`,
         abi: erc20Abi,
         functionName: 'faucet',
@@ -532,7 +555,7 @@ export default function AdminPage() {
               Create, fund, resolve and curate markets.
             </p>
           </div>
-          {deployment?.isMockUSDC && (
+          {shouldShowFaucet(network) && (
             <button
               type="button"
               onClick={() => void handleFaucet()}
@@ -545,6 +568,7 @@ export default function AdminPage() {
           )}
         </div>
 
+        <NetworkTxNotice className="mb-4" />
         {error && (
           <div className="mb-4">
             <ErrorNote message={error} />
