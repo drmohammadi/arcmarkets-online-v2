@@ -1,13 +1,24 @@
 /**
  * Migration runner. Standalone CLI, run with `npm run db:migrate`
- * (`npx tsx db/migrate.ts`).
+ * (`npx tsx db/migrate.ts`), or `npm run db:migrate:mainnet` for mainnet.
+ *
+ * ── NETWORK SELECTION ────────────────────────────────────────────────────────
+ * `--network=testnet|mainnet` (or `MIGRATE_NETWORK`) picks WHICH database to
+ * migrate. Testnet reads `DATABASE_URL`; mainnet reads `MAINNET_DATABASE_URL`
+ * and NEVER falls back to `DATABASE_URL`.
+ *
+ * That fallback is the single most important line in this file. Applying the
+ * mainnet schema to the testnet database would not corrupt any row — the tables
+ * are keyed by `chain_id` — but it would mean the operator believes mainnet was
+ * prepared when it was not, and the next thing to touch mainnet would be the
+ * indexer. Refusing to run with no target is the correct, visible failure.
  *
  * Deliberately does NOT import lib/indexer/config.ts: that module is the
  * request-path config and throws on a missing DATABASE_URL as a request-time
  * error. A migration is a one-shot script with a different failure mode and no
  * business depending on the runtime config surface.
  *
- * It also resolves DATABASE_URL itself. `npx tsx` is not Next, so it does not
+ * It also resolves the URL itself. `npx tsx` is not Next, so it does not
  * load .env.local — without this the script would fail on a machine where the
  * URL lives only in that file. The parser is inline rather than `dotenv`
  * because a 15-line job does not justify a dependency (see DEPENDENCIES.md).
@@ -23,13 +34,24 @@ import { Client } from 'pg';
 const here = dirname(fileURLToPath(import.meta.url));
 const dir = join(here, 'migrations');
 
+type MigrationNetwork = 'testnet' | 'mainnet';
+
 /**
  * Fixed advisory-lock key for "this database's migration runner". Arbitrary, but
  * it must never change and every process that migrates this database must use
  * the same value — a different key is no lock at all. Passed as a string
  * because the parameter is a Postgres bigint.
+ *
+ * PER NETWORK, because the lock protects a DATABASE, not a project. Two networks
+ * are two databases, so a mainnet deploy must not wait on a testnet deploy (or,
+ * worse, be serialized against one and conclude the other was already migrated).
+ * The testnet key is unchanged from before this became configurable, so a
+ * migration already running under the old key cannot race the new one.
  */
-const MIGRATION_LOCK_KEY = '5042002001';
+const MIGRATION_LOCK_KEYS: Record<MigrationNetwork, string> = {
+  testnet: '5042002001',
+  mainnet: '5042002002',
+};
 
 /** Wait this long for the lock, then fail loudly rather than hang a deploy. */
 const LOCK_TIMEOUT = '5s';
@@ -66,13 +88,52 @@ function readEnvFile(path: string): Record<string, string> {
   return out;
 }
 
+/**
+ * The environment variable that holds a network's database URL.
+ *
+ * Mainnet's is DIFFERENT and is never satisfied by the testnet variable — see
+ * the refusal in `main()`.
+ */
+function databaseVarFor(network: MigrationNetwork): string {
+  return network === 'mainnet' ? 'MAINNET_DATABASE_URL' : 'DATABASE_URL';
+}
+
+/**
+ * `--network=mainnet` (or `--network mainnet`), else `MIGRATE_NETWORK`, else
+ * testnet.
+ *
+ * An unrecognised value THROWS rather than defaulting. A typo in a deploy script
+ * that silently migrated the wrong network (or the same network twice while the
+ * operator believed they had done both) is exactly the failure this option
+ * exists to prevent, so it is refused by name.
+ */
+function resolveNetwork(argv: readonly string[]): MigrationNetwork {
+  let raw: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--network') {
+      raw = argv[i + 1];
+      break;
+    }
+    if (arg.startsWith('--network=')) {
+      raw = arg.slice('--network='.length);
+      break;
+    }
+  }
+  raw = (raw ?? process.env.MIGRATE_NETWORK ?? 'testnet').trim().toLowerCase();
+
+  if (raw === 'testnet' || raw === 'mainnet') return raw;
+  throw new Error(`unknown network "${raw}": expected "testnet" or "mainnet"`);
+}
+
 /** process.env wins; then .env.local; then .env. */
-function resolveDatabaseUrl(): string {
-  const fromEnv = process.env.DATABASE_URL;
+function resolveDatabaseUrl(network: MigrationNetwork): string {
+  const varName = databaseVarFor(network);
+  const fromEnv = process.env[varName];
   if (fromEnv) return fromEnv;
   const root = join(here, '..');
   for (const file of ['.env.local', '.env']) {
-    const value = readEnvFile(join(root, file))['DATABASE_URL'];
+    const value = readEnvFile(join(root, file))[varName];
     if (value) return value;
   }
   return '';
@@ -85,6 +146,32 @@ function describeTarget(connectionString: string): string {
   } catch {
     return '<redacted>';
   }
+}
+
+/**
+ * Whether two connection strings point at the same DATABASE.
+ *
+ * Deliberately the same comparison as `lib/indexer/config.ts:sameDatabase`, and
+ * duplicated here on purpose: this script must not import the runtime config
+ * (see the header), and a guard that disagrees with the indexer's would let a
+ * migration pass and the indexer then refuse — or worse, the reverse.
+ *
+ * Compares host, port and the path with trailing slashes stripped, ignoring
+ * credentials and query parameters, because the same Neon database is handed out
+ * with several of each and any difference would defeat a naive `===`.
+ */
+function sameDatabase(a: string, b: string): boolean {
+  const key = (raw: string): string => {
+    try {
+      const url = new URL(raw);
+      const path = url.pathname.replace(/\/+$/, '');
+      const port = url.port === '' ? '' : `:${url.port}`;
+      return `${url.hostname.toLowerCase()}${port}${path}`;
+    } catch {
+      return raw.trim();
+    }
+  };
+  return key(a) === key(b);
 }
 
 /**
@@ -111,11 +198,15 @@ function describeTarget(connectionString: string): string {
  * always in force on the backend that will actually do the waiting, so a wedged
  * holder fails a parallel deploy fast (Postgres 55P03) instead of hanging.
  */
-async function inLockedTransaction<T>(client: Client, body: () => Promise<T>): Promise<T> {
+async function inLockedTransaction<T>(
+  client: Client,
+  network: MigrationNetwork,
+  body: () => Promise<T>
+): Promise<T> {
   await client.query('BEGIN');
   try {
     await client.query('SELECT set_config($1, $2, true)', ['lock_timeout', LOCK_TIMEOUT]);
-    await client.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_KEY]);
+    await client.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_KEYS[network]]);
     const result = await body();
     await client.query('COMMIT');
     return result;
@@ -135,10 +226,40 @@ async function inLockedTransaction<T>(client: Client, body: () => Promise<T>): P
 }
 
 async function main(): Promise<void> {
-  const connectionString = resolveDatabaseUrl();
+  const network = resolveNetwork(process.argv.slice(2));
+  const varName = databaseVarFor(network);
+  const connectionString = resolveDatabaseUrl(network);
   if (!connectionString) {
-    throw new Error('DATABASE_URL is not set (checked process.env, .env.local, .env)');
+    /*
+     * REFUSED, never defaulted. For mainnet this is the whole point: falling
+     * back to DATABASE_URL would apply the mainnet schema to the testnet
+     * database, report success, and leave the operator believing mainnet was
+     * prepared. For testnet it is simply a missing env var.
+     */
+    throw new Error(
+      network === 'mainnet'
+        ? 'MAINNET_DATABASE_URL is not set (checked process.env, .env.local, .env). ' +
+          'Mainnet needs its own database and this will NOT fall back to DATABASE_URL.'
+        : `${varName} is not set (checked process.env, .env.local, .env)`
+    );
   }
+
+  /*
+   * The identity guard, mirroring `lib/indexer/config.ts`. A copy-pasted mainnet
+   * URL would migrate the testnet database and report it as mainnet — nothing
+   * would error, because every table is keyed by chain_id.
+   */
+  if (network === 'mainnet') {
+    const testnetUrl = process.env.DATABASE_URL;
+    if (testnetUrl && sameDatabase(testnetUrl, connectionString)) {
+      throw new Error(
+        'MAINNET_DATABASE_URL and DATABASE_URL point at the same database. ' +
+          'Refusing to run the mainnet migration against the testnet database.'
+      );
+    }
+  }
+
+  console.log(`migrating ${network}`);
 
   const client = new Client({ connectionString });
   await client.connect();
@@ -148,7 +269,7 @@ async function main(): Promise<void> {
     // EXISTS` can collide in the catalog and fail with a unique violation on
     // pg_type_typname_nsp_index — on a fresh database that is exactly the
     // deploy failure this lock exists to prevent.
-    await inLockedTransaction(client, () =>
+    await inLockedTransaction(client, network, () =>
       client.query(
         'CREATE TABLE IF NOT EXISTS schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())'
       )
@@ -161,7 +282,7 @@ async function main(): Promise<void> {
       // One transaction per file, each holding the lock, each carrying its own
       // INSERT — so a failed migration leaves no record, and check-then-apply
       // is serialized as a whole rather than only at the insert.
-      await inLockedTransaction(client, async () => {
+      await inLockedTransaction(client, network, async () => {
         // Re-read inside the lock. A read taken before acquiring it could have
         // been overtaken by a runner that has since committed this very file.
         const done = new Set(
