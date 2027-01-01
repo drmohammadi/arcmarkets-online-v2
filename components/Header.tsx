@@ -4,11 +4,13 @@ import { useCallback, useEffect, useState } from 'react';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useAccount, useChainId, useReadContract } from 'wagmi';
+import { useAccount, useReadContract } from 'wagmi';
 import { getDeployment } from '@/lib/contracts';
 import { marketFactoryAbi } from '@/lib/abis';
 import { FaucetButton } from './FaucetButton';
 import { LogoLink } from './Logo';
+import { useNetwork, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkSelector, NetworkStatusBanner } from './NetworkSelector';
 
 /*
  * Top-level navigation.
@@ -25,11 +27,14 @@ const NAV = [
 ] as const;
 
 export function Header() {
-  const { address, isConnected } = useAccount();
-  const chainId = useChainId();
+  const { address } = useAccount();
+  const { network, chainId } = useNetwork();
+  const { isConnected, matches, promptSwitch, switching } = useWalletChainMatch();
   const pathname = usePathname();
   const deployment = getDeployment(chainId);
-  const unsupported = isConnected && !deployment;
+  // The wallet disagrees with the SELECTED network. Reads are unaffected (they
+  // name the selected chain explicitly); only signing is, so offer the switch.
+  const walletMismatch = isConnected && !matches;
 
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -40,6 +45,7 @@ export function Header() {
   // Only surface the Admin link to the factory owner. This is a UI convenience,
   // not a security boundary — the page itself and the contract both re-check.
   const { data: owner } = useReadContract({
+    chainId,
     address: deployment?.marketFactory as `0x${string}` | undefined,
     abi: marketFactoryAbi,
     functionName: 'owner',
@@ -77,11 +83,20 @@ export function Header() {
         </nav>
 
         <div className="ml-auto flex items-center gap-2">
-          {unsupported && (
-            <span role="alert" className="hidden text-2xs font-medium text-no sm:inline">
-              Wrong network — switch to Arc
-            </span>
+          {walletMismatch && (
+            <button
+              type="button"
+              role="alert"
+              onClick={promptSwitch}
+              disabled={switching}
+              className="hidden text-2xs font-medium text-no underline-offset-2 hover:underline disabled:opacity-50 sm:inline"
+            >
+              {switching ? 'Switching…' : `Wallet on wrong network — switch to ${network.shortLabel}`}
+            </button>
           )}
+          <span className="hidden sm:inline-flex">
+            <NetworkSelector />
+          </span>
           {/* Faucet is in the mobile menu instead, to leave room for Connect. */}
           <span className="hidden sm:inline-flex">
             <FaucetButton />
@@ -147,18 +162,26 @@ export function Header() {
               );
             })}
           </nav>
-          <div className="mt-3 border-t border-edge pt-3">
+          <div className="mt-3 space-y-2 border-t border-edge pt-3">
+            <NetworkSelector fullWidth />
             <FaucetButton fullWidth />
           </div>
         </div>
       )}
 
       {/* Mobile network warning: the inline one is hidden at this width. */}
-      {unsupported && (
-        <p role="alert" className="border-t border-edge bg-no-soft px-4 py-1.5 text-2xs text-no sm:hidden">
-          Wrong network — switch to Arc to trade.
-        </p>
+      {walletMismatch && (
+        <button
+          type="button"
+          role="alert"
+          onClick={promptSwitch}
+          disabled={switching}
+          className="block w-full border-t border-edge bg-no-soft px-4 py-1.5 text-left text-2xs text-no sm:hidden"
+        >
+          Wallet on wrong network — tap to switch to {network.label} to trade.
+        </button>
       )}
+      <NetworkStatusBanner />
     </header>
   );
 }

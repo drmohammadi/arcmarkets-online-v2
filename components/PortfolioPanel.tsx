@@ -2,7 +2,6 @@
 
 import { useCallback, useMemo } from 'react';
 import Link from 'next/link';
-import { useChainId } from 'wagmi';
 import { MarketAvatar, Badge, EmptyState, Skeleton } from '@/components/ui';
 import { StaleNotice } from '@/components/StaleNotice';
 import { RedeemButton } from '@/components/RedeemButton';
@@ -17,6 +16,7 @@ import { parseQuestion } from '@/lib/eventGroups';
 import { formatResolutionDate } from '@/lib/time';
 import { redeemableAmount } from '@/lib/redeemable';
 import { useDeletedMarkets } from '@/hooks/useDeletedMarkets';
+import { useSelectedChainId } from '@/lib/networkContext';
 
 const ZERO = BigInt(0);
 
@@ -43,7 +43,7 @@ const ZERO = BigInt(0);
  * still count toward the redeemable total. See the comment on `positions`.
  */
 export function PortfolioPanel({ address }: { address: `0x${string}` }) {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const deployment = getDeployment(chainId);
   const conditionalTokens = deployment?.conditionalTokens as `0x${string}` | undefined;
   const collateralToken = deployment?.collateralToken as `0x${string}` | undefined;

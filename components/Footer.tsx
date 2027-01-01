@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { SITE, resolvedSections, type SiteLink } from '@/lib/links';
 import { Logo } from './Logo';
+import { NetworkDisclaimer } from './NetworkSelector';
 
 /**
  * Site footer.
@@ -12,7 +13,8 @@ import { Logo } from './Logo';
  *
  * Still a server component. The only client JS it pulls in is `Logo`, which
  * needs state to fall back to the monogram when a configured logo URL fails to
- * load; everything else here is static markup.
+ * load, and `NetworkDisclaimer`, whose wording depends on the selected network;
+ * everything else here is static markup.
  *
  * Responsive: single column on mobile, two at sm, four at lg. The bottom bar
  * stacks vertically until sm.
@@ -57,9 +59,7 @@ export function Footer() {
           <p>
             &copy; {year} {SITE.name}. Built by Fabio on Arc.
           </p>
-          <p>
-            Testnet build markets settle in test USDC and carry no monetary value.
-          </p>
+          <NetworkDisclaimer />
         </div>
       </div>
     </footer>

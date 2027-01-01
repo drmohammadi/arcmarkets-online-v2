@@ -7,6 +7,8 @@ import { sanitizeText } from '@/lib/sanitize';
 import { formatUsdc } from '@/lib/format';
 import { redeemableAmount } from '@/lib/redeemable';
 import type { PayoutInfo } from '@/lib/ledger';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from './NetworkTxNotice';
 
 /**
  * The single Redeem control, used by both the market page and the portfolio.
@@ -54,8 +56,10 @@ export function RedeemButton({
   compact?: boolean;
 }) {
   const [error, setError] = useState('');
+  const chainId = useSelectedChainId();
+  const { canTransact } = useWalletChainMatch();
   const { writeContract, data: txHash, isPending } = useWriteContract();
-  const { isLoading: waiting, isSuccess } = useWaitForTransactionReceipt({ hash: txHash });
+  const { isLoading: waiting, isSuccess } = useWaitForTransactionReceipt({ hash: txHash, chainId });
   const working = isPending || waiting;
 
   useEffect(() => {
@@ -73,6 +77,10 @@ export function RedeemButton({
         });
 
   function handleRedeem() {
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     if (!conditionalTokens || !collateralToken || !conditionId) {
       setError('Market data is still loading. Try again in a moment.');
       return;
@@ -80,6 +88,7 @@ export function RedeemButton({
     setError('');
     writeContract(
       {
+        chainId,
         address: conditionalTokens,
         abi: conditionalTokensAbi,
         functionName: 'redeemPositions',
@@ -116,6 +125,17 @@ export function RedeemButton({
       <p className={`${compact ? 'text-2xs' : 'mt-3 text-xs'} text-content-muted`}>
         {compact ? 'Nothing to redeem' : 'This market resolved against your position, so there is nothing to redeem.'}
       </p>
+    );
+  }
+
+  // The amount is still shown (it is a read), but the button is replaced by the
+  // reason it cannot be pressed, so holders on the wrong chain know what to do.
+  if (!canTransact) {
+    return (
+      <div className={compact ? '' : 'mt-3'}>
+        <p className="text-2xs text-content-muted">Redeemable: ${formatUsdc(redeemable)}</p>
+        <NetworkTxNotice className="mt-1.5" />
+      </div>
     );
   }
 

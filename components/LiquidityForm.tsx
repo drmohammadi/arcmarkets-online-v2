@@ -10,6 +10,8 @@ import {
 import { erc20Abi, fpmmAbi } from '@/lib/abis';
 import { sanitizeText } from '@/lib/sanitize';
 import { formatUsdc, parseUsdc } from '@/lib/format';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from './NetworkTxNotice';
 
 /**
  * Self-contained add-liquidity control for a single market's FPMM.
@@ -24,16 +26,19 @@ export function LiquidityForm({
   collateralToken: `0x${string}`;
 }) {
   const { address } = useAccount();
+  const chainId = useSelectedChainId();
+  const { canTransact } = useWalletChainMatch();
   const [amountInput, setAmountInput] = useState('');
   const [error, setError] = useState('');
 
   const { writeContract, data: txHash, isPending } = useWriteContract();
-  const { isLoading: txWaiting } = useWaitForTransactionReceipt({ hash: txHash });
+  const { isLoading: txWaiting } = useWaitForTransactionReceipt({ hash: txHash, chainId });
   const working = isPending || txWaiting;
 
   const amount = parseUsdc(amountInput); // BigInt(0) on invalid input
 
   const { data: usdcBalance } = useReadContract({
+    chainId,
     address: collateralToken,
     abi: erc20Abi,
     functionName: 'balanceOf',
@@ -42,6 +47,7 @@ export function LiquidityForm({
   });
 
   const { data: allowance } = useReadContract({
+    chainId,
     address: collateralToken,
     abi: erc20Abi,
     functionName: 'allowance',
@@ -57,9 +63,14 @@ export function LiquidityForm({
   }
 
   function handleApprove() {
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     setError('');
     writeContract(
       {
+        chainId,
         address: collateralToken,
         abi: erc20Abi,
         functionName: 'approve',
@@ -71,9 +82,14 @@ export function LiquidityForm({
 
   function handleAddLiquidity() {
     if (amount === BigInt(0)) return;
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     setError('');
     writeContract(
       {
+        chainId,
         address: fpmm,
         abi: fpmmAbi,
         functionName: 'addLiquidity',
@@ -101,7 +117,7 @@ export function LiquidityForm({
             Balance: {usdcBalance ? formatUsdc(usdcBalance as bigint) : '0'} USDC
           </p>
         </div>
-        {needsApproval ? (
+        {!canTransact ? null : needsApproval ? (
           <button
             onClick={handleApprove}
             disabled={working}
@@ -119,6 +135,7 @@ export function LiquidityForm({
           </button>
         )}
       </div>
+      <NetworkTxNotice className="mt-2" />
       {error && (
         <p className="text-xs text-red-600 mt-2" role="alert">
           {error}

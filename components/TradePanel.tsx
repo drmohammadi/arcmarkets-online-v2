@@ -18,6 +18,8 @@ import {
   maxSharesIn,
 } from '@/lib/pricing';
 import { ErrorNote, Badge } from './ui';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from './NetworkTxNotice';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
 import { RedeemButton } from './RedeemButton';
 import type { PayoutInfo } from '@/lib/ledger';
 
@@ -86,6 +88,9 @@ export function TradePanel({
   onRedeemed?: () => void;
 }) {
   const { address, isConnected } = useAccount();
+  // Reads follow the selected network; writes additionally need the wallet on it.
+  const chainId = useSelectedChainId();
+  const { canTransact } = useWalletChainMatch();
   const [mode, setMode] = useState<Mode>('buy');
   const [outcome, setOutcome] = useState<Outcome>(initialOutcome);
   const [amountInput, setAmountInput] = useState('');
@@ -99,7 +104,7 @@ export function TradePanel({
   }, [initialOutcome, touched]);
 
   const { writeContract, data: txHash, isPending } = useWriteContract();
-  const { isLoading: txWaiting, isSuccess: txDone } = useWaitForTransactionReceipt({ hash: txHash });
+  const { isLoading: txWaiting, isSuccess: txDone } = useWaitForTransactionReceipt({ hash: txHash, chainId });
 
   /** Which kind of transaction is currently in flight (see PendingAction). */
   const [pending, setPending] = useState<PendingAction | null>(null);
@@ -124,6 +129,7 @@ export function TradePanel({
   const heldShares = outcome === 0 ? yesShares : noShares;
 
   const { data: balance } = useReadContract({
+    chainId,
     address: collateralToken,
     abi: erc20Abi,
     functionName: 'balanceOf',
@@ -132,6 +138,7 @@ export function TradePanel({
   });
 
   const { data: allowance, refetch: refetchAllowance } = useReadContract({
+    chainId,
     address: collateralToken,
     abi: erc20Abi,
     functionName: 'allowance',
@@ -140,6 +147,7 @@ export function TradePanel({
   });
 
   const { data: isOperator, refetch: refetchOperator } = useReadContract({
+    chainId,
     address: conditionalTokens,
     abi: conditionalTokensAbi,
     functionName: 'isApprovedForAll',
@@ -191,6 +199,7 @@ export function TradePanel({
   }, [txDone, txHash, pending, refetchAllowance, refetchOperator, onTraded]);
 
   const { data: buyQuote } = useReadContract({
+    chainId,
     address: fpmm,
     abi: fpmmAbi,
     functionName: 'calcBuyAmount',
@@ -199,6 +208,7 @@ export function TradePanel({
   });
 
   const { data: sellQuote } = useReadContract({
+    chainId,
     address: fpmm,
     abi: fpmmAbi,
     functionName: 'calcSellAmount',
@@ -269,6 +279,10 @@ export function TradePanel({
   }
 
   function guard(): boolean {
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return false;
+    }
     if (!fpmm || !collateralToken) {
       setError('Market is not fully loaded yet. Try again in a moment.');
       return false;
@@ -285,12 +299,22 @@ export function TradePanel({
     setError('');
     setPending('approve-erc20');
     writeContract(
-      { address: collateralToken, abi: erc20Abi, functionName: 'approve', args: [fpmm, amount] },
+      {
+        chainId,
+        address: collateralToken,
+        abi: erc20Abi,
+        functionName: 'approve',
+        args: [fpmm, amount],
+      },
       { onError }
     );
   }
 
   function handleApproveOperator() {
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     if (!conditionalTokens || !fpmm) {
       setError('Market is not fully loaded yet. Try again in a moment.');
       return;
@@ -299,6 +323,7 @@ export function TradePanel({
     setPending('approve-operator');
     writeContract(
       {
+        chainId,
         address: conditionalTokens,
         abi: conditionalTokensAbi,
         functionName: 'setApprovalForAll',
@@ -315,6 +340,7 @@ export function TradePanel({
     if (mode === 'buy') {
       writeContract(
         {
+          chainId,
           address: fpmm,
           abi: fpmmAbi,
           functionName: 'buy',
@@ -325,6 +351,7 @@ export function TradePanel({
     } else {
       writeContract(
         {
+          chainId,
           address: fpmm,
           abi: fpmmAbi,
           functionName: 'sell',
@@ -566,7 +593,13 @@ export function TradePanel({
       )}
 
       <div className="mt-3">
-        {needsErc20Approval ? (
+        {/*
+          `chainId` on every write makes wagmi refuse to sign on any other chain
+          (ConnectorChainMismatchError); this notice is the user-facing half.
+        */}
+        {!canTransact ? (
+          <NetworkTxNotice />
+        ) : needsErc20Approval ? (
           <Action onClick={handleApproveErc20} working={working} label="Approve USDC" />
         ) : needsOperatorApproval ? (
           <Action onClick={handleApproveOperator} working={working} label="Approve shares" />

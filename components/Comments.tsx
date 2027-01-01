@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useAccount, useChainId, usePublicClient, useWriteContract } from 'wagmi';
+import { useAccount, usePublicClient, useWriteContract } from 'wagmi';
 import { getSocialAddress } from '@/lib/contracts';
 import { socialAbi } from '@/lib/abis';
 import { useComments, useUsernames, COMMENT_PAGE_SIZE } from '@/hooks/useSocial';
@@ -10,6 +10,8 @@ import { byteLength } from '@/lib/metadataFields';
 import { formatRelativeTime, formatAbsoluteTime } from '@/lib/time';
 import { shortAddress } from '@/lib/sanitize';
 import { ErrorNote, EmptyState, Skeleton } from './ui';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from '@/components/NetworkTxNotice';
 
 /**
  * A market's comment thread.
@@ -27,10 +29,11 @@ import { ErrorNote, EmptyState, Skeleton } from './ui';
  *     textarea would lose what the user wrote.
  */
 export function Comments({ questionId }: { questionId: bigint }) {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getSocialAddress(chainId);
   const { address, isConnected } = useAccount();
-  const publicClient = usePublicClient();
+  const publicClient = usePublicClient({ chainId });
+  const { canTransact } = useWalletChainMatch();
 
   const [page, setPage] = useState(0);
   const [text, setText] = useState('');
@@ -67,6 +70,10 @@ export function Comments({ questionId }: { questionId: bigint }) {
     // narrowing. A cast would silence the error while leaving a real null able
     // to reach writeContract.
     if (!registry) return;
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     if (empty) {
       setError('Write something first.');
       return;
@@ -79,6 +86,7 @@ export function Comments({ questionId }: { questionId: bigint }) {
     setBusy(true);
     try {
       const hash = await writeContractAsync({
+        chainId,
         address: registry,
         abi: socialAbi,
         functionName: 'postComment',
@@ -131,12 +139,13 @@ export function Comments({ questionId }: { questionId: bigint }) {
             <button
               type="button"
               onClick={handlePost}
-              disabled={busy || empty || tooLong}
+              disabled={busy || empty || tooLong || !canTransact}
               className="h-9 rounded-lg bg-brand px-4 text-xs font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
             >
               {busy ? 'Posting…' : 'Post'}
             </button>
           </div>
+          <NetworkTxNotice className="mt-2" />
           {error && (
             <div className="mt-2">
               <ErrorNote message={error} />

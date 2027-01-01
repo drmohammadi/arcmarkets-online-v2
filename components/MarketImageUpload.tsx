@@ -1,9 +1,9 @@
 'use client';
 
 import { useId, useRef, useState } from 'react';
-import { useChainId } from 'wagmi';
 import { processImageFile, setMarketImage, clearMarketImage } from '@/lib/marketImages';
 import { useMarketImage } from '@/hooks/useMarketImage';
+import { useSelectedChainId } from '@/lib/networkContext';
 
 /**
  * Image picker for one market, used from the admin panel.
@@ -22,7 +22,7 @@ export function MarketImageUpload({
   questionId: bigint;
   question: string;
 }) {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const current = useMarketImage(questionId);
   const inputRef = useRef<HTMLInputElement>(null);
   const inputId = useId();

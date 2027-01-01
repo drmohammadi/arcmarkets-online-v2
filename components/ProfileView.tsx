@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useAccount, useChainId, usePublicClient, useWriteContract } from 'wagmi';
+import { useAccount, usePublicClient, useWriteContract } from 'wagmi';
 import { Header } from '@/components/Header';
 import { TradeTable, PnlValue } from '@/components/TradeTable';
 import { PortfolioPanel } from '@/components/PortfolioPanel';
@@ -15,6 +15,8 @@ import { socialAbi } from '@/lib/abis';
 import { formatUsdc } from '@/lib/format';
 import { shortAddress } from '@/lib/sanitize';
 import { validateUsername, MAX_NAME_BYTES } from '@/lib/username';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from '@/components/NetworkTxNotice';
 
 /**
  * A wallet's public profile: name, holdings, totals and trade history.
@@ -163,10 +165,11 @@ export function ProfileView({ address }: { address: `0x${string}` }) {
 
 /** Claim or change the connected wallet's display name. */
 function UsernameEditor({ current, onSaved }: { current: string; onSaved: () => void }) {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getSocialAddress(chainId);
-  const publicClient = usePublicClient();
+  const publicClient = usePublicClient({ chainId });
   const { writeContractAsync } = useWriteContract();
+  const { canTransact } = useWalletChainMatch();
 
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState('');
@@ -207,6 +210,10 @@ function UsernameEditor({ current, onSaved }: { current: string; onSaved: () => 
     // Same reason as Comments.handlePost: this is a hoisted declaration, so the
     // early return above does not narrow `registry` here. Guard rather than cast.
     if (!registry) return;
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
     const check = validateUsername(value);
     if (!check.ok) {
       setError(check.error);
@@ -216,6 +223,7 @@ function UsernameEditor({ current, onSaved }: { current: string; onSaved: () => 
     setBusy(true);
     try {
       const hash = await writeContractAsync({
+        chainId,
         address: registry,
         abi: socialAbi,
         functionName: 'setUsername',
@@ -258,7 +266,7 @@ function UsernameEditor({ current, onSaved }: { current: string; onSaved: () => 
         <button
           type="button"
           onClick={handleSave}
-          disabled={busy}
+          disabled={busy || !canTransact}
           className="h-9 rounded-lg bg-brand px-4 text-xs font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
         >
           {busy ? 'Saving…' : 'Save'}
@@ -272,6 +280,7 @@ function UsernameEditor({ current, onSaved }: { current: string; onSaved: () => 
           Cancel
         </button>
       </div>
+      <NetworkTxNotice className="mt-2" />
       {error && (
         <div className="mt-2">
           <ErrorNote message={error} />

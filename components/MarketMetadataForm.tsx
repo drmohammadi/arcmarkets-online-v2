@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useChainId, usePublicClient, useWriteContract } from 'wagmi';
+import { usePublicClient, useWriteContract } from 'wagmi';
 import { useQueryClient } from '@tanstack/react-query';
 import { getMetadataAddress } from '@/lib/contracts';
 import { marketMetadataAbi } from '@/lib/abis';
@@ -16,6 +16,8 @@ import {
   byteLength,
   validateMetadataFields,
 } from '@/lib/metadataFields';
+import { useSelectedChainId, useWalletChainMatch } from '@/lib/networkContext';
+import { NetworkTxNotice, NETWORK_BLOCKED_MESSAGE } from '@/components/NetworkTxNotice';
 
 /**
  * Edit one market's on-chain description / image URL / resolution source.
@@ -35,9 +37,10 @@ export function MarketMetadataForm({
   questionId: bigint;
   question: string;
 }) {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getMetadataAddress(chainId);
-  const publicClient = usePublicClient();
+  const publicClient = usePublicClient({ chainId });
+  const { canTransact } = useWalletChainMatch();
   const queryClient = useQueryClient();
   const meta = useMarketMetadata(questionId);
 
@@ -78,6 +81,10 @@ export function MarketMetadataForm({
   async function handleSave() {
     setError('');
     setSaved(false);
+    if (!canTransact) {
+      setError(NETWORK_BLOCKED_MESSAGE);
+      return;
+    }
 
     const check = validateMetadataFields({ description, imageUrl, resolutionSource });
     if (!check.ok) {
@@ -88,6 +95,7 @@ export function MarketMetadataForm({
     setBusy(true);
     try {
       const hash = await writeContractAsync({
+        chainId,
         address: registry as `0x${string}`,
         abi: marketMetadataAbi,
         functionName: 'setMetadata',
@@ -203,10 +211,11 @@ export function MarketMetadataForm({
         </p>
       )}
 
+      <NetworkTxNotice className="mt-2" />
       <button
         type="button"
         onClick={() => void handleSave()}
-        disabled={busy}
+        disabled={busy || !canTransact}
         className="mt-3 h-9 w-full rounded-lg bg-brand text-xs font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
       >
         {busy ? 'Saving…' : 'Save details'}

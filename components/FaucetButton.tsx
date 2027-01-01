@@ -1,13 +1,14 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { useAccount, useChainId, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi';
+import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi';
 import { useQueryClient } from '@tanstack/react-query';
-import { getDeployment } from '@/lib/contracts';
 import { erc20Abi } from '@/lib/abis';
 import { sanitizeText } from '@/lib/sanitize';
 import { formatUsdc } from '@/lib/format';
 import { FAUCET_URL } from '@/lib/links';
+import { useNetwork, useWalletChainMatch } from '@/lib/networkContext';
+import { shouldShowFaucet } from '@/lib/networks';
 
 /**
  * Test-USDC faucet, available to EVERY visitor.
@@ -16,8 +17,10 @@ import { FAUCET_URL } from '@/lib/links';
  * address per day), so this needs no owner gating — the previous faucet control
  * lived on /admin, where the people who actually need test funds cannot reach it.
  *
- * Renders nothing unless this chain's collateral is MockUSDC. On mainnet the
- * collateral is real USDC, which has no faucet() and must never appear to.
+ * Renders nothing unless `shouldShowFaucet` says so: a testnet whose collateral
+ * is MockUSDC. On mainnet the collateral is real USDC, which has no faucet() and
+ * must never appear to — and the predicate is covered by tests, unlike an inline
+ * condition here would be.
  *
  * NOTE on the two faucets: this mints COLLATERAL to trade with. Arc's gas token
  * is native USDC, and a wallet with no native balance cannot pay for this
@@ -25,16 +28,17 @@ import { FAUCET_URL } from '@/lib/links';
  * the only useful option in that state.
  */
 export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
-  const chainId = useChainId();
+  const { network, chainId, deployment } = useNetwork();
+  const { canTransact, promptSwitch } = useWalletChainMatch();
   const { address, isConnected } = useAccount();
-  const deployment = getDeployment(chainId);
+  const showFaucet = shouldShowFaucet(network);
   const queryClient = useQueryClient();
 
   const [error, setError] = useState('');
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   const token = deployment?.collateralToken as `0x${string}` | undefined;
-  const enabled = !!deployment?.isMockUSDC && !!token && !!address;
+  const enabled = showFaucet && !!token && !!address;
 
   useEffect(() => {
     const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30_000);
@@ -44,6 +48,7 @@ export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
   // Cooldown state, so the button can be disabled with a real countdown rather
   // than letting the user send a transaction that is guaranteed to revert.
   const { data: lastClaim, refetch: refetchClaim } = useReadContract({
+    chainId,
     address: token,
     abi: erc20Abi,
     functionName: 'lastFaucetClaim',
@@ -51,12 +56,14 @@ export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
     query: { enabled },
   });
   const { data: cooldown } = useReadContract({
+    chainId,
     address: token,
     abi: erc20Abi,
     functionName: 'FAUCET_COOLDOWN',
     query: { enabled },
   });
   const { data: faucetAmount } = useReadContract({
+    chainId,
     address: token,
     abi: erc20Abi,
     functionName: 'FAUCET_AMOUNT',
@@ -64,7 +71,7 @@ export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
   });
 
   const { writeContract, data: txHash, isPending } = useWriteContract();
-  const { isLoading: waiting, isSuccess: done } = useWaitForTransactionReceipt({ hash: txHash });
+  const { isLoading: waiting, isSuccess: done } = useWaitForTransactionReceipt({ hash: txHash, chainId });
   const working = isPending || waiting;
 
   useEffect(() => {
@@ -81,7 +88,7 @@ export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
     return next > nowSec ? next - nowSec : 0;
   }, [lastClaim, cooldown, nowSec]);
 
-  if (!deployment?.isMockUSDC) return null;
+  if (!showFaucet) return null;
 
   const amountLabel =
     typeof faucetAmount === 'bigint' ? `${formatUsdc(faucetAmount)} test USDC` : 'test USDC';
@@ -119,9 +126,16 @@ export function FaucetButton({ fullWidth = false }: { fullWidth?: boolean }) {
             setError('Faucet is unavailable on this network.');
             return;
           }
+          if (!canTransact) {
+            // Wallet on another chain: ask it to move rather than sign a claim
+            // the wrong chain would revert (or, worse, accept).
+            setError(`Switch your wallet to ${network.label} to claim.`);
+            promptSwitch();
+            return;
+          }
           setError('');
           writeContract(
-            { address: token, abi: erc20Abi, functionName: 'faucet' },
+            { chainId, address: token, abi: erc20Abi, functionName: 'faucet' },
             {
               onError: (err) => {
                 const msg = err instanceof Error ? err.message : String(err);
