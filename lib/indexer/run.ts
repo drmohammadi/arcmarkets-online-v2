@@ -59,8 +59,9 @@ import {
   type MarketEventInsert,
 } from '../db/queries';
 import { safeAddress } from '../sanitize';
+import { DEFAULT_NETWORK_KEY, type NetworkKey } from '../networks';
 import { nextChunkCeiling } from './chunking';
-import { getIndexerConfig } from './config';
+import { getIndexerConfig, type IndexerConfig } from './config';
 import {
   FACTORY_EVENTS,
   FPMM_EVENTS,
@@ -106,6 +107,18 @@ export interface IndexRunOptions {
    */
   maxRequests: number;
   reason: 'traffic' | 'cron' | 'manual';
+  /**
+   * Which network to index, defaulting to testnet.
+   *
+   * This selects BOTH the chain settings (via `getIndexerConfig`) AND the
+   * database every write lands in. It is not merely a label: a run with the
+   * wrong key would read one chain and write its events into the other network's
+   * database, and because every table is keyed by `chain_id` the rows would not
+   * even collide — the corruption would be silent.
+   *
+   * Callers that have resolved a network from a request MUST pass it.
+   */
+  network?: NetworkKey;
   /**
    * Index this chain instead of the configured one, replacing
    * `getIndexerConfig()`'s chain fields and the deployments lookup.
@@ -487,6 +500,56 @@ export function normalizeChainSettings(settings: ChainSettings): ChainSettings {
 // ---------------------------------------------------------------------------
 
 /**
+ * Chain settings for a resolved network config.
+ *
+ * ── THE MAINNET START BLOCK IS CONFIGURATION, NOT DERIVATION ─────────────────
+ * Both networks end up with a ChainSettings, but they get their `startBlock` from
+ * different places, and the difference is deliberate:
+ *
+ *  - TESTNET derives it from `deployments[chainId].startBlock` — the factory's
+ *    deployment block. That is an exact bound (no event can predate it) and it is
+ *    what makes a 1.7M-block history sweepable. `deploymentSettings` enforces it.
+ *
+ *  - MAINNET takes it from `MAINNET_INDEXER_START_BLOCK`, and REFUSES TO RUN when
+ *    that is unset. Mainnet begins at a chosen recent block and does not
+ *    backfill, so the floor is a decision rather than a fact about the chain. It
+ *    is also not yet knowable from the deployment record, because that record
+ *    does not exist until the owner deploys.
+ *
+ * The refusal matters more than it looks. `ensureIndexerState` will not raise a
+ * stored `start_block`; a run that guessed low would pin mainnet to a backfill it
+ * was explicitly told to skip, and the only fix would be resetting the cursor and
+ * re-indexing. Guessing costs a corrupted cursor; refusing costs one env var.
+ */
+function chainSettingsFor(cfg: IndexerConfig): ChainSettings {
+  if (cfg.key === 'mainnet') {
+    const deployment = getDeployment(cfg.chainId);
+    if (!deployment) {
+      throw new Error(
+        `indexer: mainnet (chain ${cfg.chainId}) has no deployments entry yet, so there is ` +
+          'no factory to index. Deploy the mainnet contracts first.'
+      );
+    }
+    if (cfg.startBlock === null) {
+      throw new Error(
+        'indexer: MAINNET_INDEXER_START_BLOCK is not set. Mainnet indexing starts from a ' +
+          'chosen recent block and does NOT backfill, so this must be configured explicitly ' +
+          '— it is never derived from the deployment record.'
+      );
+    }
+    return normalizeChainSettings({
+      chainId: cfg.chainId,
+      factory: deployment.marketFactory,
+      startBlock: cfg.startBlock,
+      rpcUrl: cfg.rpcUrl,
+      confirmations: cfg.confirmations,
+    });
+  }
+
+  return deploymentSettings(cfg.chainId, cfg.rpcUrl, cfg.confirmations);
+}
+
+/**
  * Chain settings from config plus the committed deployments record.
  *
  * `startBlock` is REQUIRED here, unlike `lib/contracts.ts:getStartBlock`, which
@@ -569,8 +632,12 @@ function emptyResult(from: bigint): IndexRunResult {
  * Anything in `notes` makes the same stamp report `degraded` instead — which is
  * the point: a tick is not the same claim as a healthy tick.
  */
-async function flushNotes(chainId: number, notes: readonly string[]): Promise<void> {
-  await recordError(chainId, notes.length > 0 ? notes.join(' | ') : null);
+async function flushNotes(
+  chainId: number,
+  notes: readonly string[],
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<void> {
+  await recordError(chainId, notes.length > 0 ? notes.join(' | ') : null, network);
 }
 
 /**
@@ -586,12 +653,13 @@ async function noProgressResult(
   chainId: number,
   notes: string[],
   what: string,
-  result: IndexRunResult
+  result: IndexRunResult,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<IndexRunResult> {
   const note = `${what} covered no contiguous range; the checkpoint did not move`;
   console.error(`[indexer] chain ${chainId}: ${note}`);
   notes.push(note);
-  await flushNotes(chainId, notes);
+  await flushNotes(chainId, notes, network);
   return { ...result, noProgress: true };
 }
 
@@ -605,11 +673,15 @@ async function noProgressResult(
  * trace. Its own failure is swallowed — the caller already has an error to
  * return, and replacing it with a secondary database error loses the diagnosis.
  */
-async function reportError(chainId: number, err: unknown): Promise<string> {
+async function reportError(
+  chainId: number,
+  err: unknown,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<string> {
   const error = messageOf(err);
   console.error(`[indexer] chain ${chainId} run failed:`, error);
   try {
-    await recordError(chainId, error);
+    await recordError(chainId, error, network);
   } catch (recordErr) {
     console.error('[indexer] recordError also failed:', messageOf(recordErr));
   }
@@ -617,9 +689,13 @@ async function reportError(chainId: number, err: unknown): Promise<string> {
 }
 
 /** Release the lease, never letting its own failure replace the run's result. */
-async function releaseQuietly(chainId: number, owner: string): Promise<void> {
+async function releaseQuietly(
+  chainId: number,
+  owner: string,
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<void> {
   try {
-    await releaseLease(chainId, owner);
+    await releaseLease(chainId, owner, network);
   } catch (err) {
     console.error(`[indexer] releasing the lease on chain ${chainId} failed:`, messageOf(err));
   }
@@ -637,10 +713,11 @@ async function releaseQuietly(chainId: number, owner: string): Promise<void> {
 async function persistLearnedChunk(
   chainId: number,
   current: bigint | null,
-  spans: readonly (bigint | null)[]
+  spans: readonly (bigint | null)[],
+  network: NetworkKey = DEFAULT_NETWORK_KEY
 ): Promise<void> {
   const learned = foldAcceptedChunk(current, spans);
-  if (learned !== null) await saveAcceptedChunk(chainId, learned);
+  if (learned !== null) await saveAcceptedChunk(chainId, learned, network);
 }
 
 /**
@@ -653,15 +730,17 @@ async function persistLearnedChunk(
  * → headers for distinct blocks only → replay → ONE transaction → release.
  */
 export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult> {
+  const network: NetworkKey = opts.network ?? DEFAULT_NETWORK_KEY;
+
   // -- Settings. No database, no network, so nothing here can be reported to
   // -- `last_error`: the state row may not exist yet.
   let settings: ChainSettings;
   let configuredChunk: bigint;
   try {
-    const cfg = getIndexerConfig();
+    const cfg = getIndexerConfig(network);
     settings = opts.chain
       ? normalizeChainSettings(opts.chain)
-      : deploymentSettings(cfg.chainId, cfg.rpcUrl, cfg.confirmations);
+      : chainSettingsFor(cfg);
     configuredChunk = cfg.chunkBlocks;
   } catch (err) {
     const error = messageOf(err);
@@ -675,7 +754,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
   // -- error: from here the state row exists, which is the only condition under
   // -- which `recordError` actually records anything.
   try {
-    await ensureIndexerState(chainId, settings.factory, settings.startBlock);
+    await ensureIndexerState(chainId, settings.factory, settings.startBlock, network);
   } catch (err) {
     const error = messageOf(err);
     console.error(`[indexer] bootstrap failed for chain ${chainId}:`, error);
@@ -688,9 +767,14 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
   const owner = leaseOwner(opts.reason);
   let leased: IndexerStateRow | null;
   try {
-    leased = await acquireLease(chainId, owner, LEASE_SECONDS[opts.reason] ?? LEASE_SECONDS.manual);
+    leased = await acquireLease(
+      chainId,
+      owner,
+      LEASE_SECONDS[opts.reason] ?? LEASE_SECONDS.manual,
+      network
+    );
   } catch (err) {
-    return { ...emptyResult(settings.startBlock), error: await reportError(chainId, err) };
+    return { ...emptyResult(settings.startBlock), error: await reportError(chainId, err, network) };
   }
   if (leased === null) {
     return { ...emptyResult(settings.startBlock), skippedBecauseLeased: true };
@@ -745,7 +829,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       const atCursor = await rpc.getBlockHeader(cursor);
       requests += 1;
       if (atCursor.hash !== cursorHash.toLowerCase()) {
-        const candidates = await blocksAtOrBelow(chainId, cursor - ONE, MAX_REORG_WALKBACK);
+        const candidates = await blocksAtOrBelow(chainId, cursor - ONE, MAX_REORG_WALKBACK, network);
         const probe = await probeReorgCut(rpc, candidates, cursor, settings.startBlock);
         requests += probe.requests;
         if (probe.cut === null) {
@@ -766,7 +850,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
         await withTx(async (c) => {
           await truncateAbove(c, chainId, cut);
           await resetCheckpoint(c, chainId, cut, cutHash);
-        });
+        }, network);
         const note =
           `reorg on chain ${chainId}: block ${cursor} no longer matches its stored hash; ` +
           `cut at ${cut} (${reorgDepth} blocks, ${probe.reason}) and re-indexing forward`;
@@ -785,7 +869,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       // Caught up — genuinely nothing to do, which is a healthy state and stays
       // one. Still a tick: without the stamp `/api/indexer/status` calls a healthy,
       // idle chain `stalled`.
-      await flushNotes(chainId, notes);
+      await flushNotes(chainId, notes, network);
       return { ...emptyResult(cursor + ONE), requests, reorgDepth, backfillComplete };
     }
     hadWork = true;
@@ -814,17 +898,17 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       // The budget ended the sweep before one range landed contiguously. Keep
       // whatever it learned about the endpoint's width limit — `acceptedSpan` can
       // be non-null here — or those requests bought nothing at all.
-      await persistLearnedChunk(chainId, state.acceptedChunk, [factorySweep.acceptedSpan]);
-      return await noProgressResult(chainId, notes, `factory sweep of [${range.from}, ${range.to}]`, {
-        ...emptyResult(range.from),
-        requests,
-        reorgDepth,
-        backfillComplete,
-        budgetStopped: true,
-      });
+      await persistLearnedChunk(chainId, state.acceptedChunk, [factorySweep.acceptedSpan], network);
+      return await noProgressResult(
+        chainId,
+        notes,
+        `factory sweep of [${range.from}, ${range.to}]`,
+        { ...emptyResult(range.from), requests, reorgDepth, backfillComplete, budgetStopped: true },
+        network
+      );
     }
 
-    const poolToQuestion = await questionIdByFpmm(chainId);
+    const poolToQuestion = await questionIdByFpmm(chainId, network);
     const factory = decodeFactoryLogs(factorySweep.logs);
     for (const market of factory.created) {
       poolToQuestion.set(market.fpmm.toLowerCase(), market.questionId);
@@ -857,17 +941,19 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
     // writes wrong reserves for every later event in that pool.
     const coverageTo = poolSweep ? poolSweep.coveredTo : factorySweep.coveredTo;
     if (coverageTo === null) {
-      await persistLearnedChunk(chainId, state.acceptedChunk, [
-        factorySweep.acceptedSpan,
-        poolSweep ? poolSweep.acceptedSpan : null,
-      ]);
-      return await noProgressResult(chainId, notes, `pool sweep of [${range.from}, ${factorySweep.coveredTo}]`, {
-        ...emptyResult(range.from),
-        requests,
-        reorgDepth,
-        backfillComplete,
-        budgetStopped: true,
-      });
+      await persistLearnedChunk(
+        chainId,
+        state.acceptedChunk,
+        [factorySweep.acceptedSpan, poolSweep ? poolSweep.acceptedSpan : null],
+        network
+      );
+      return await noProgressResult(
+        chainId,
+        notes,
+        `pool sweep of [${range.from}, ${factorySweep.coveredTo}]`,
+        { ...emptyResult(range.from), requests, reorgDepth, backfillComplete, budgetStopped: true },
+        network
+      );
     }
 
     const created = atOrBelow(factory.created, coverageTo);
@@ -878,7 +964,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
     // -- `knownBlockHeaders` is why "once per block" is once EVER and not once per
     // -- run: a block already in `blocks` is never re-fetched, and its stored time
     // -- still feeds `upsertMarkets` when a rewound checkpoint re-covers it.
-    const stored = await knownBlockHeaders(chainId, range.from, coverageTo);
+    const stored = await knownBlockHeaders(chainId, range.from, coverageTo, network);
     const missing = missingBlockNumbers(
       distinctBlockNumbers([created, resolved, poolEvents]),
       new Set(stored.keys())
@@ -947,7 +1033,8 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       // see `latestReplayState`. In a normal forward-only run they are the same
       // row; when a checkpoint has been rewound without truncating they are not,
       // and the global tail would fold this range onto a state that includes it.
-      const seed = (await latestReplayState(chainId, group.questionId, range.from)) ?? zeroState();
+      const seed =
+        (await latestReplayState(chainId, group.questionId, range.from, network)) ?? zeroState();
       for (const row of replay(seed, group.events)) {
         const header = headers.get(row.blockNumber.toString());
         if (!header) {
@@ -1014,7 +1101,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       const inserted = await insertMarketEvents(c, chainId, eventRows);
       await commitCheckpoint(c, chainId, effectiveTo, checkpointHash, learnedChunk, reachedHead);
       return inserted;
-    });
+    }, network);
 
     // AFTER the commit, deliberately: `commitCheckpoint` clears `last_error`, so a
     // note written before it would be erased by the very transaction that stored
@@ -1042,7 +1129,7 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       );
       notes.push(`${grouped.orphans.length} pool event(s) could not be attributed to a market`);
     }
-    await flushNotes(chainId, notes);
+    await flushNotes(chainId, notes, network);
 
     return {
       ranBlocks: effectiveTo - range.from + ONE,
@@ -1073,10 +1160,10 @@ export async function runIndexer(opts: IndexRunOptions): Promise<IndexRunResult>
       // A failed run that had a range to cover advanced the checkpoint by zero
       // blocks, which is exactly what `noProgress` reports. `error` says why.
       noProgress: hadWork,
-      error: await reportError(chainId, err),
+      error: await reportError(chainId, err, network),
     };
   } finally {
-    await releaseQuietly(chainId, owner);
+    await releaseQuietly(chainId, owner, network);
   }
 }
 
