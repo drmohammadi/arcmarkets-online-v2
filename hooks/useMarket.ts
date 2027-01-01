@@ -1,6 +1,7 @@
 'use client';
 
-import { useReadContract, useReadContracts, useChainId } from 'wagmi';
+import { useReadContract, useReadContracts } from 'wagmi';
+import { useSelectedChainId } from '@/lib/networkContext';
 import { getDeployment } from '@/lib/contracts';
 import { marketFactoryAbi, fpmmAbi } from '@/lib/abis';
 
@@ -9,7 +10,8 @@ import { marketFactoryAbi, fpmmAbi } from '@/lib/abis';
  * Returns null-ish fields until data arrives; callers must handle loading.
  */
 export function useMarket(questionId: bigint | null) {
-  const chainId = useChainId();
+  // The selected network. Every read names it, so the wallet's chain is irrelevant.
+  const chainId = useSelectedChainId();
   const deployment = getDeployment(chainId);
   const factory = deployment?.marketFactory as `0x${string}` | undefined;
   const enabled = !!factory && questionId !== null;
@@ -17,6 +19,7 @@ export function useMarket(questionId: bigint | null) {
   const { data: record, isLoading: loadingRecord } = useReadContract({
     address: factory,
     abi: marketFactoryAbi,
+    chainId,
     functionName: 'markets',
     args: questionId !== null ? [questionId] : undefined,
     query: { enabled },
@@ -29,9 +32,9 @@ export function useMarket(questionId: bigint | null) {
 
   const { data: fpmmData, isLoading: loadingFpmm } = useReadContracts({
     contracts: [
-      { address: fpmm, abi: fpmmAbi, functionName: 'reserves' as const },
-      { address: fpmm, abi: fpmmAbi, functionName: 'fee' as const },
-      { address: fpmm, abi: fpmmAbi, functionName: 'totalSupply' as const },
+      { address: fpmm, abi: fpmmAbi, chainId, functionName: 'reserves' as const },
+      { address: fpmm, abi: fpmmAbi, chainId, functionName: 'fee' as const },
+      { address: fpmm, abi: fpmmAbi, chainId, functionName: 'totalSupply' as const },
     ],
     query: { enabled: !!fpmm && fpmm !== '0x0000000000000000000000000000000000000000' },
   });

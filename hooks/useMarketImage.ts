@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useChainId } from 'wagmi';
 import { getMarketImage, IMAGE_CHANGE_EVENT } from '@/lib/marketImages';
+import { useSelectedChainId } from '@/lib/networkContext';
 
 /**
  * The stored image for one market, kept in sync with uploads.
@@ -15,7 +15,7 @@ import { getMarketImage, IMAGE_CHANGE_EVENT } from '@/lib/marketImages';
  * since the native one does not fire in the tab that made the change.
  */
 export function useMarketImage(questionId: bigint | null): string | null {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const [src, setSrc] = useState<string | null>(null);
 
   useEffect(() => {

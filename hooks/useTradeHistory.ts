@@ -89,7 +89,7 @@
 
 import { useCallback, useMemo } from 'react';
 import { parseAbiItem } from 'viem';
-import { useChainId, usePublicClient } from 'wagmi';
+import { usePublicClient } from 'wagmi';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { enqueueRpc, isRateLimit } from '@/lib/rpcQueue';
 import {
@@ -101,6 +101,8 @@ import {
 } from '@/lib/logCache';
 import { sweepLogs } from '@/lib/logScan';
 import { getStartBlock } from '@/lib/contracts';
+import { useNetwork } from '@/lib/networkContext';
+import { withNetworkParam, type NetworkKey } from '@/lib/networks';
 
 const EV_BUY = parseAbiItem(
   'event Buy(address indexed buyer, uint256 outcome, uint256 investmentAmount, uint256 sharesOut)'
@@ -282,7 +284,7 @@ interface ApiPoint {
  *
  * Total: never throws. Every failure is a null.
  */
-async function loadFromApi(questionId: bigint): Promise<HistoryData | null> {
+async function loadFromApi(questionId: bigint, network: NetworkKey): Promise<HistoryData | null> {
   try {
     /*
      * `from=all` because a price chart's whole point is the record, not a recent
@@ -298,7 +300,10 @@ async function loadFromApi(questionId: bigint): Promise<HistoryData | null> {
      * succeed and degrade every first visitor after a suspension.
      */
     const res = await fetch(
-      `/api/markets/${questionId.toString()}/chart?from=all&interval=auto&limit=${MAX_POINTS}`,
+      withNetworkParam(
+        `/api/markets/${questionId.toString()}/chart?from=all&interval=auto&limit=${MAX_POINTS}`,
+        network
+      ),
       { headers: { accept: 'application/json' } }
     );
     if (!res.ok) return null;
@@ -372,8 +377,8 @@ export function useTradeHistory(
    */
   questionId?: bigint
 ): TradeHistory {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  const { chainId, network } = useNetwork();
+  const client = usePublicClient({ chainId });
   const queryClient = useQueryClient();
   const enabled = !!client && !!fpmm;
 
@@ -404,7 +409,7 @@ export function useTradeHistory(
        * decision below rather than fetching a URL with `undefined` in it.
        */
       if (CHART_SOURCE !== 'rpc') {
-        const fromApi = questionId === undefined ? null : await loadFromApi(questionId);
+        const fromApi = questionId === undefined ? null : await loadFromApi(questionId, network.key);
         if (fromApi !== null) return fromApi;
         // `api` is fetch-only by definition: degrade to the live point rather
         // than quietly spending the 40-request sweep this mode exists to avoid.

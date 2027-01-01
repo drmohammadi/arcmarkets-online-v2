@@ -1,11 +1,12 @@
 'use client';
 
 import { useCallback, useMemo } from 'react';
-import { useChainId, useReadContract } from 'wagmi';
+import { useReadContract } from 'wagmi';
 import { getMetadataAddress } from '@/lib/contracts';
 import { marketMetadataAbi } from '@/lib/abis';
 import { sanitizeText, sanitizeMultiline } from '@/lib/sanitize';
 import { safeImageUrl } from '@/lib/links';
+import { useSelectedChainId } from '@/lib/networkContext';
 
 /**
  * On-chain market metadata: description, image URL, resolution source.
@@ -74,11 +75,12 @@ export function useMarketMetadata(questionId: bigint | null): MarketMetadata & {
   available: boolean;
   refetch: () => void;
 } {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getMetadataAddress(chainId);
   const enabled = !!registry && questionId !== null;
 
   const { data, isLoading, refetch } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: marketMetadataAbi,
     functionName: 'getMetadata',
@@ -120,7 +122,7 @@ export function useMarketMetadataBatch(questionIds: bigint[]): {
   isLoading: boolean;
   available: boolean;
 } {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getMetadataAddress(chainId);
 
   // Content-addressed identity: same ids in the same order => same string =>
@@ -137,6 +139,7 @@ export function useMarketMetadataBatch(questionIds: bigint[]): {
   const enabled = !!registry && ids.length > 0;
 
   const { data, isLoading } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: marketMetadataAbi,
     functionName: 'getMetadataBatch',

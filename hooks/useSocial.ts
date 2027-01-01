@@ -1,11 +1,12 @@
 'use client';
 
 import { useCallback, useMemo } from 'react';
-import { useChainId, useReadContract } from 'wagmi';
+import { useReadContract } from 'wagmi';
 import { getSocialAddress } from '@/lib/contracts';
 import { socialAbi } from '@/lib/abis';
 import { sanitizeText, safeAddress } from '@/lib/sanitize';
 import { displayName } from '@/lib/username';
+import { useSelectedChainId } from '@/lib/networkContext';
 
 /**
  * Usernames and comments from the Social registry.
@@ -57,11 +58,12 @@ export function useUsername(address: `0x${string}` | undefined): {
   available: boolean;
   refetch: () => void;
 } {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getSocialAddress(chainId);
   const enabled = !!registry && !!address;
 
   const { data, isLoading, refetch } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: socialAbi,
     functionName: 'usernameOf',
@@ -92,7 +94,7 @@ export function useUsernames(addresses: string[]): {
   isLoading: boolean;
   available: boolean;
 } {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getSocialAddress(chainId);
 
   // Deduplicate and normalize before hashing: the same set of authors in a
@@ -114,6 +116,7 @@ export function useUsernames(addresses: string[]): {
   const enabled = !!registry && list.length > 0;
 
   const { data, isLoading } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: socialAbi,
     functionName: 'usernamesOf',
@@ -166,11 +169,12 @@ export function useComments(
   available: boolean;
   refetch: () => void;
 } {
-  const chainId = useChainId();
+  const chainId = useSelectedChainId();
   const registry = getSocialAddress(chainId);
   const enabled = !!registry && questionId !== null;
 
   const { data: countData, isLoading: countLoading, refetch: refetchCount } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: socialAbi,
     functionName: 'commentCount',
@@ -186,6 +190,7 @@ export function useComments(
   const limit = Math.max(0, end - offset);
 
   const { data: pageData, isLoading: pageLoading, refetch: refetchPage } = useReadContract({
+    chainId,
     address: registry ?? undefined,
     abi: socialAbi,
     functionName: 'commentsPaged',

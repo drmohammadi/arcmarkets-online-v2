@@ -49,7 +49,7 @@
 
 import { useCallback, useMemo } from 'react';
 import { parseAbiItem } from 'viem';
-import { useChainId, usePublicClient } from 'wagmi';
+import { usePublicClient } from 'wagmi';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { enqueueRpc, isRateLimit } from '@/lib/rpcQueue';
 import {
@@ -64,6 +64,8 @@ import { getStartBlock } from '@/lib/contracts';
 import { safeAddress } from '@/lib/sanitize';
 import type { LedgerTrade } from '@/lib/ledger';
 import type { Market } from './useMarkets';
+import { useNetwork } from '@/lib/networkContext';
+import { withNetworkParam, type NetworkKey } from '@/lib/networks';
 
 const EV_BUY = parseAbiItem(
   'event Buy(address indexed buyer, uint256 outcome, uint256 investmentAmount, uint256 sharesOut)'
@@ -194,8 +196,8 @@ export interface TradeLedger {
 }
 
 export function useTradeLedger(markets: Market[]): TradeLedger {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  const { chainId, network } = useNetwork();
+  const client = usePublicClient({ chainId });
   const queryClient = useQueryClient();
 
   // Content-addressed identity: the same market set in any order yields the
@@ -257,7 +259,7 @@ export function useTradeLedger(markets: Market[]): TradeLedger {
        * So it runs even when `addresses` is empty, which the sweep cannot do.
        */
       if (LEDGER_SOURCE !== 'rpc') {
-        const fromApi = await loadLedgerFromApi();
+        const fromApi = await loadLedgerFromApi(network.key);
         if (fromApi) return fromApi;
         // `api` is strict: no silent fall-through to the expensive path. Only
         // `auto` degrades, and only after the API has actually failed.
@@ -311,9 +313,9 @@ export function useTradeLedger(markets: Market[]): TradeLedger {
  * that route deliberately degrades rather than 5xx'ing, and treating its 200 as
  * success would strand the caller with an empty leaderboard.
  */
-async function loadLedgerFromApi(): Promise<LedgerData | null> {
+async function loadLedgerFromApi(network: NetworkKey): Promise<LedgerData | null> {
   try {
-    const res = await fetch(`/api/trades?limit=${API_LIMIT}`, {
+    const res = await fetch(withNetworkParam(`/api/trades?limit=${API_LIMIT}`, network), {
       headers: { accept: 'application/json' },
     });
     if (!res.ok) return null;

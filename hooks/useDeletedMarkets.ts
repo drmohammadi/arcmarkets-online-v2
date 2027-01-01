@@ -1,6 +1,8 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
+import { useNetwork } from '@/lib/networkContext';
+import { sameChainPlaceholder, withNetworkParam, type NetworkKey } from '@/lib/networks';
 
 /**
  * The set of markets removed from the app, shared by every visitor.
@@ -33,8 +35,10 @@ export interface DeletedMarkets {
   refresh: () => void;
 }
 
-async function fetchDeleted(): Promise<{ ids: string[]; degraded: boolean }> {
-  const res = await fetch('/api/markets/flags', { headers: { accept: 'application/json' } });
+async function fetchDeleted(network: NetworkKey): Promise<{ ids: string[]; degraded: boolean }> {
+  const res = await fetch(withNetworkParam('/api/markets/flags', network), {
+    headers: { accept: 'application/json' },
+  });
   if (!res.ok) return { ids: [], degraded: true };
 
   const body: unknown = await res.json();
@@ -54,15 +58,23 @@ async function fetchDeleted(): Promise<{ ids: string[]; degraded: boolean }> {
   return { ids, degraded };
 }
 
+/** The flags query key for a chain. Shared with `useAdminFlagWrite`, which invalidates it. */
+export function marketFlagsKey(chainId: number) {
+  return ['arc', 'market-flags', chainId] as const;
+}
+
 export function useDeletedMarkets(): DeletedMarkets {
+  const { network, chainId } = useNetwork();
   const { data, isLoading, refetch } = useQuery<{ ids: string[]; degraded: boolean }, Error>({
-    queryKey: ['arc', 'market-flags'],
+    // Chain-scoped. This key used to be `['arc', 'market-flags']` with no chain
+    // id, so one network's removed-market set was served to the other.
+    queryKey: marketFlagsKey(chainId),
     staleTime: FLAGS_STALE_MS,
     gcTime: 30 * 60_000,
     refetchOnWindowFocus: false,
     retry: 1,
-    placeholderData: (prev) => prev,
-    queryFn: fetchDeleted,
+    placeholderData: sameChainPlaceholder(chainId),
+    queryFn: () => fetchDeleted(network.key),
   });
 
   return {

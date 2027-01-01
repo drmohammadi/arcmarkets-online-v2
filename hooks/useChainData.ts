@@ -62,10 +62,12 @@
  */
 
 import { useCallback, useMemo } from 'react';
-import { useChainId, usePublicClient } from 'wagmi';
+import { usePublicClient } from 'wagmi';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { parseAbi } from 'viem';
 import { getDeployment } from '@/lib/contracts';
+import { useNetwork } from '@/lib/networkContext';
+import { sameChainPlaceholder, withNetworkParam, type NetworkKey } from '@/lib/networks';
 import { marketFactoryAbi, fpmmAbi, conditionalTokensAbi } from '@/lib/abis';
 import { enqueueCall } from '@/lib/rpcQueue';
 import { yesProbBps, poolLiquidity } from '@/lib/pricing';
@@ -199,8 +201,9 @@ export function useMarketsData(): {
   incomplete: boolean;
   refresh: () => void;
 } {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  // The SELECTED network, not the wallet's: reads follow the header selector.
+  const { chainId } = useNetwork();
+  const client = usePublicClient({ chainId });
   const queryClient = useQueryClient();
   const deployment = getDeployment(chainId);
   const factory = deployment?.marketFactory as `0x${string}` | undefined;
@@ -226,7 +229,7 @@ export function useMarketsData(): {
     retry: false,
     // Keep the previous snapshot visible while a refetch is in flight, so a
     // slow refresh never blanks a populated page.
-    placeholderData: (prev) => prev,
+    placeholderData: sameChainPlaceholder(chainId),
     queryFn: async () => {
       if (!client || !factory) return { markets: [], incomplete: false };
       return loadMarkets(client, factory, collateral);
@@ -269,8 +272,9 @@ export function useMarketPoolsData(markets: MarketWithPositions[] | Market[]): {
   incomplete: boolean;
   refresh: () => void;
 } {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  // The SELECTED network, not the wallet's: reads follow the header selector.
+  const { chainId } = useNetwork();
+  const client = usePublicClient({ chainId });
   const queryClient = useQueryClient();
 
   const targets = useMemo(
@@ -299,7 +303,7 @@ export function useMarketPoolsData(markets: MarketWithPositions[] | Market[]): {
     refetchOnWindowFocus: false,
     refetchOnMount: false,
     retry: false,
-    placeholderData: (prev) => prev,
+    placeholderData: sameChainPlaceholder(chainId),
     queryFn: async () => {
       if (!client) return { byId: {}, incomplete: false };
 
@@ -384,9 +388,9 @@ const PAYOUT_SOURCE: 'api' | 'rpc' | 'auto' =
  * condition to the RPC path below — the same behaviour as before this existed.
  * Total: never throws.
  */
-async function loadPayoutsFromApi(): Promise<Map<string, PayoutInfo> | null> {
+async function loadPayoutsFromApi(network: NetworkKey): Promise<Map<string, PayoutInfo> | null> {
   try {
-    const res = await fetch('/api/markets/payouts', {
+    const res = await fetch(withNetworkParam('/api/markets/payouts', network), {
       headers: { accept: 'application/json' },
     });
     if (!res.ok) return null;
@@ -446,8 +450,9 @@ export function useMarketPayoutsData(markets: MarketWithPositions[] | Market[]):
   payoutFor: (conditionId: string | undefined) => PayoutInfo | null;
   isLoading: boolean;
 } {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  // The SELECTED network, not the wallet's: reads follow the header selector.
+  const { chainId, network } = useNetwork();
+  const client = usePublicClient({ chainId });
   const deployment = getDeployment(chainId);
   const conditionalTokens = deployment?.conditionalTokens as `0x${string}` | undefined;
 
@@ -495,7 +500,7 @@ export function useMarketPayoutsData(markets: MarketWithPositions[] | Market[]):
        */
       const out: Record<string, PayoutInfo> = {};
       if (PAYOUT_SOURCE !== 'rpc') {
-        const indexed = await loadPayoutsFromApi();
+        const indexed = await loadPayoutsFromApi(network.key);
         if (indexed) {
           for (const id of conditionIds) {
             const hit = indexed.get(id.toLowerCase());
@@ -577,8 +582,9 @@ export function useWalletPositions(
   stale: boolean;
   refresh: () => void;
 } {
-  const client = usePublicClient();
-  const chainId = useChainId();
+  // The SELECTED network, not the wallet's: reads follow the header selector.
+  const { chainId } = useNetwork();
+  const client = usePublicClient({ chainId });
   const queryClient = useQueryClient();
   const deployment = getDeployment(chainId);
   const conditionalTokens = deployment?.conditionalTokens as `0x${string}` | undefined;
@@ -611,7 +617,7 @@ export function useWalletPositions(
     refetchOnWindowFocus: false,
     refetchOnMount: false,
     retry: false,
-    placeholderData: (prev) => prev,
+    placeholderData: sameChainPlaceholder(chainId),
     queryFn: async () => {
       if (!client || !address || !conditionalTokens) return {};
 

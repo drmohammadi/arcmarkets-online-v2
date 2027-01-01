@@ -3,7 +3,9 @@
 import { useCallback, useState } from 'react';
 import { useSignMessage } from 'wagmi';
 import { useQueryClient } from '@tanstack/react-query';
-import { useChainId } from 'wagmi';
+import { useNetwork } from '@/lib/networkContext';
+import { withNetworkParam } from '@/lib/networks';
+import { marketFlagsKey } from './useDeletedMarkets';
 import { buildAdminMessage } from '@/lib/admin/message';
 import { sanitizeText } from '@/lib/sanitize';
 
@@ -35,7 +37,10 @@ export interface AdminFlagWrite {
 }
 
 export function useAdminFlagWrite(): AdminFlagWrite {
-  const chainId = useChainId();
+  // The selected network names the database (via `?network=`) AND the chain id
+  // signed into the message; the server rebuilds the message from its own config
+  // for that network, so the two must agree or the signature will not verify.
+  const { network, chainId } = useNetwork();
   const { signMessageAsync } = useSignMessage();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
@@ -47,7 +52,7 @@ export function useAdminFlagWrite(): AdminFlagWrite {
       setError('');
       setBusy(true);
       try {
-        const nonceRes = await fetch('/api/admin/nonce', {
+        const nonceRes = await fetch(withNetworkParam('/api/admin/nonce', network.key), {
           headers: { accept: 'application/json' },
         });
         if (!nonceRes.ok) {
@@ -81,7 +86,7 @@ export function useAdminFlagWrite(): AdminFlagWrite {
 
         const signature = await signMessageAsync({ message });
 
-        const res = await fetch('/api/admin/markets/flags', {
+        const res = await fetch(withNetworkParam('/api/admin/markets/flags', network.key), {
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           body: JSON.stringify({
@@ -102,7 +107,7 @@ export function useAdminFlagWrite(): AdminFlagWrite {
           return false;
         }
 
-        await queryClient.invalidateQueries({ queryKey: ['arc', 'market-flags'] });
+        await queryClient.invalidateQueries({ queryKey: marketFlagsKey(chainId) });
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -116,7 +121,7 @@ export function useAdminFlagWrite(): AdminFlagWrite {
         setBusy(false);
       }
     },
-    [chainId, signMessageAsync, queryClient]
+    [chainId, network.key, signMessageAsync, queryClient]
   );
 
   return { setDeleted, busy, error, clearError: () => setError('') };
