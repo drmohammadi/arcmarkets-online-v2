@@ -23,7 +23,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { ensurePoolReachable } from '@/lib/db/pool';
-import { getIndexerConfig } from '@/lib/indexer/config';
+import { resolveRouteNetwork } from '@/lib/api/network';
+import { getCronSecret } from '@/lib/indexer/config';
 import { jsonNumber } from '@/lib/indexer/report';
 import { runIndexer, type IndexRunResult } from '@/lib/indexer/run';
 
@@ -103,20 +104,13 @@ function jsonWith(body: unknown, status: number): NextResponse {
 }
 
 async function tick(request: Request): Promise<NextResponse> {
-  // Inside the handler, never at module scope: it throws without DATABASE_URL,
-  // and `next build` imports this file.
-  let config;
-  try {
-    config = getIndexerConfig();
-  } catch (err) {
-    console.error(
-      '[indexer] tick refused: configuration is incomplete:',
-      err instanceof Error ? err.message : 'unknown error'
-    );
-    return jsonWith({ error: 'the indexer is not configured on this deployment' }, 503);
-  }
-
-  const secret = config.cronSecret;
+  /*
+   * AUTHENTICATE FIRST, RESOLVE THE NETWORK SECOND. This order is load-bearing:
+   * network resolution can answer 400 or 503, and doing it before the credential
+   * check would let an unauthenticated caller enumerate which networks this
+   * deployment has configured by the shape of the refusal.
+   */
+  const secret = getCronSecret();
   if (!secret) {
     // 503, not 401 and certainly not a run: "no secret" is a deployment that is
     // not ready, and running anyway would make the endpoint public.
@@ -128,11 +122,18 @@ async function tick(request: Request): Promise<NextResponse> {
     return jsonWith({ error: 'unauthorized' }, 401);
   }
 
+  // `vercel.json` runs two crons, each naming its network explicitly. Absent
+  // means testnet, matching every other route.
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config: net } = resolved;
+  const config = net.indexer;
+
   // Best effort, and its failure is deliberately NOT returned: `runIndexer` will
   // fail on its own first statement and report that failure in the shape the
   // caller already expects. Warming here only buys the cold-start retry.
   try {
-    await ensurePoolReachable();
+    await ensurePoolReachable(network);
   } catch (err) {
     console.error(
       '[indexer] tick: the database was unreachable before the run:',
@@ -144,6 +145,7 @@ async function tick(request: Request): Promise<NextResponse> {
     maxBlocks: config.cronMaxBlocks,
     maxRequests: CRON_MAX_REQUESTS,
     reason: 'cron',
+    network,
   });
 
   /*

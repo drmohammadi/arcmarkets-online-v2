@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getIndexerConfig } from '@/lib/indexer/config';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { selectDeletedMarkets } from '@/lib/db/queries';
 
 /**
@@ -27,22 +27,29 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 15;
 
-export async function GET(): Promise<NextResponse> {
-  let config;
-  try {
-    config = getIndexerConfig();
-  } catch {
-    // Not configured is not an error for a reader: the app simply has no
-    // removals to report.
+export async function GET(request: Request): Promise<NextResponse> {
+  /*
+   * Unlike the other read routes, an UNAVAILABLE network still answers 200 with
+   * an empty set here — but only for a network we recognise. That preserves this
+   * route's documented fail-open contract (a curation lookup must never blank the
+   * site), and it is safe: an empty removal set for mainnet hides nothing and
+   * exposes nothing, because it is never a testnet set. An UNRECOGNISED network
+   * is still a 400.
+   */
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) {
+    if (resolved.response.status === 400) return resolved.response;
     const res = NextResponse.json({ deleted: [], meta: { degraded: true } }, { status: 200 });
     res.headers.set('cache-control', 'no-store');
     return res;
   }
+  const { network, config } = resolved;
 
   try {
-    // chainId from server config, never a query parameter: a caller must not be
-    // able to ask for another chain's curation state.
-    const ids = await selectDeletedMarkets(config.chainId);
+    // The chain id still comes from SERVER config. The caller names a network
+    // from a two-value allowlist; it can never supply an arbitrary chain id, so it
+    // still cannot ask for some other chain's curation state.
+    const ids = await selectDeletedMarkets(config.chainId, network);
     const res = NextResponse.json(
       { deleted: ids.map((id) => id.toString()), meta: { degraded: false } },
       { status: 200 }

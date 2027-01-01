@@ -30,10 +30,10 @@
  */
 
 import { NextResponse } from 'next/server';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { ensurePoolReachable } from '@/lib/db/pool';
 import { readIndexerState, selectLedgerTrades } from '@/lib/db/queries';
 import { scheduleBackgroundIndex } from '@/lib/indexer/background';
-import { getIndexerConfig } from '@/lib/indexer/config';
 import { blocksBehindOf, jsonNumber, readChainHead } from '@/lib/indexer/report';
 
 /** `pg` speaks TCP, which the edge runtime has no sockets for. */
@@ -119,6 +119,19 @@ export async function GET(request: Request): Promise<NextResponse> {
   const params = new URL(request.url).searchParams;
   const limit = parseLimit(params.get('limit'));
 
+  /*
+   * Resolve the network BEFORE anything else, and outside the try below.
+   *
+   * An unrecognised `?network=` is a 400 and an unavailable one a 503 — both are
+   * answers the caller needs, and neither should be swallowed by this route's
+   * degrade-to-empty behavior. Falling through to the catch would turn "you asked
+   * for a network that does not exist" into "there are no trades", which reads as
+   * a working empty market rather than as a bad request.
+   */
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config } = resolved;
+
   const meta: LedgerMeta = {
     complete: false,
     truncated: false,
@@ -129,19 +142,17 @@ export async function GET(request: Request): Promise<NextResponse> {
   };
 
   try {
-    // Inside the try: it throws when DATABASE_URL is unset, and never at module
-    // scope — `next build` imports this file.
-    const config = getIndexerConfig();
-    await ensurePoolReachable();
+    await ensurePoolReachable(network);
 
     // Ask for one more than we will return, so truncation is observed rather
     // than inferred from a row count that happens to equal the limit.
     const headPromise = readChainHead(config.rpcUrl);
     const rows = await selectLedgerTrades({
       chainId: config.chainId,
+      network,
       limit: limit + 1,
     });
-    const state = await readIndexerState(config.chainId);
+    const state = await readIndexerState(config.chainId, network);
     const head = await headPromise;
 
     const truncated = rows.length > limit;
@@ -185,12 +196,13 @@ export async function GET(request: Request): Promise<NextResponse> {
     const nowSec = Math.floor(Date.now() / 1000);
     const lastTickSec =
       state?.lastTickAt instanceof Date ? Math.floor(state.lastTickAt.getTime() / 1000) : null;
-    if (lastTickSec === null || nowSec - lastTickSec > config.staleSeconds) {
+    if (lastTickSec === null || nowSec - lastTickSec > config.indexer.staleSeconds) {
       try {
         scheduleBackgroundIndex({
-          maxBlocks: config.trafficMaxBlocks,
+          maxBlocks: config.indexer.trafficMaxBlocks,
           maxRequests: 6,
           reason: 'traffic',
+          network,
         });
       } catch (err) {
         // Its own guard, so a scheduler hiccup cannot discard a response that is

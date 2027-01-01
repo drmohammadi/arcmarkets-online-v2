@@ -38,10 +38,10 @@ import {
   parseIntervalName,
   resolveInterval,
 } from '@/lib/chart/buckets';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { ensurePoolReachable } from '@/lib/db/pool';
 import { readIndexerState, selectChartRows } from '@/lib/db/queries';
 import { scheduleBackgroundIndex } from '@/lib/indexer/background';
-import { getIndexerConfig } from '@/lib/indexer/config';
 import { blocksBehindOf, jsonNumber, readChainHead } from '@/lib/indexer/report';
 import { BPS } from '@/lib/pricing';
 
@@ -162,6 +162,12 @@ export async function GET(
     limit
   );
 
+  // Resolved outside the degrade-to-empty try below: an unknown network is a
+  // 400 and an unavailable one a 503, and neither may read as "no history".
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config } = resolved;
+
   const meta: ChartMeta = {
     questionId: jsonNumber(questionId),
     outcome,
@@ -172,11 +178,7 @@ export async function GET(
   };
 
   try {
-    // Inside the try: it throws when DATABASE_URL is unset, and never at module
-    // scope — `next build` imports this file, and a missing env var must fail a
-    // request rather than the build.
-    const config = getIndexerConfig();
-    await ensurePoolReachable();
+    await ensurePoolReachable(network);
 
     // The head read is not a database call, so it overlaps freely. The two
     // QUERIES are sequential on purpose: the pool holds at most 3 clients, and
@@ -186,13 +188,14 @@ export async function GET(
     const headPromise = readChainHead(config.rpcUrl);
     const rows = await selectChartRows({
       chainId: config.chainId,
+      network,
       questionId,
       fromSec,
       toSec,
       stepSec,
       limit,
     });
-    const state = await readIndexerState(config.chainId);
+    const state = await readIndexerState(config.chainId, network);
     const head = await headPromise;
 
     const points = rows.map((row) => ({
@@ -225,12 +228,13 @@ export async function GET(
      */
     const lastTickSec =
       state?.lastTickAt instanceof Date ? Math.floor(state.lastTickAt.getTime() / 1000) : null;
-    if (lastTickSec === null || nowSec - lastTickSec > config.staleSeconds) {
+    if (lastTickSec === null || nowSec - lastTickSec > config.indexer.staleSeconds) {
       try {
         scheduleBackgroundIndex({
-          maxBlocks: config.trafficMaxBlocks,
+          maxBlocks: config.indexer.trafficMaxBlocks,
           maxRequests: 6,
           reason: 'traffic',
+          network,
         });
       } catch (err) {
         // Its own guard, so a scheduler hiccup cannot discard a response that is

@@ -22,7 +22,7 @@
 import { NextResponse } from 'next/server';
 import { ensurePoolReachable } from '@/lib/db/pool';
 import { readIndexerState } from '@/lib/db/queries';
-import { getIndexerConfig } from '@/lib/indexer/config';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { blocksBehindOf, jsonNumber, readChainHead } from '@/lib/indexer/report';
 
 /** `pg` speaks TCP, which the edge runtime has no sockets for. */
@@ -98,24 +98,16 @@ function statusOf(args: {
   return 'syncing';
 }
 
-export async function GET(): Promise<NextResponse> {
+export async function GET(request: Request): Promise<NextResponse> {
   const headers = { 'Cache-Control': 'no-store' };
 
-  // Inside the handler, never at module scope: it throws without DATABASE_URL,
-  // and `next build` imports this file.
-  let config;
-  try {
-    config = getIndexerConfig();
-  } catch (err) {
-    console.error(
-      '[indexer] status: configuration is incomplete:',
-      err instanceof Error ? err.message : 'unknown error'
-    );
-    return NextResponse.json(
-      { error: 'the indexer is not configured on this deployment', status: 'degraded' },
-      { status: 503, headers }
-    );
-  }
+  // 400 for an unknown network, 503 for one not configured on this deployment.
+  // Reporting testnet's health in answer to a mainnet query would make a
+  // mainnet outage look healthy.
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config: net } = resolved;
+  const config = net.indexer;
 
   // The head read is not a database call and never rejects, so it overlaps the
   // connect and the query freely.
@@ -123,8 +115,8 @@ export async function GET(): Promise<NextResponse> {
 
   let state;
   try {
-    await ensurePoolReachable();
-    state = await readIndexerState(config.chainId);
+    await ensurePoolReachable(network);
+    state = await readIndexerState(config.chainId, network);
   } catch (err) {
     // 503 on a health endpoint is the correct answer to "the store this reports
     // on is unreachable" — unlike the chart route, there is nothing to degrade
@@ -145,6 +137,7 @@ export async function GET(): Promise<NextResponse> {
         lastTickAt: null,
         leaseHeld: false,
         lastError: 'the index database could not be read',
+        network,
         chainId: config.chainId,
       },
       { status: 503, headers }
@@ -185,9 +178,17 @@ export async function GET(): Promise<NextResponse> {
       // holding the lease (`run.ts:leaseOwner` builds it from the reason), which
       // is the difference between "cron is mid-backfill" and "every visitor is
       // triggering a catch-up".
+      network,
       chainId: config.chainId,
       confirmations: config.confirmations,
       startBlock: state === null ? null : jsonNumber(state.startBlock),
+      /*
+       * Whether this network's index covers history back to the factory's
+       * deployment. False for mainnet, which starts at a configured recent block
+       * and never backfills: the UI uses this to say "history begins at …"
+       * instead of presenting a partial history as complete.
+       */
+      backfillsHistory: net.startBlock === null,
       acceptedChunk: acceptedChunk === null ? null : jsonNumber(acceptedChunk),
       leaseUntil: state?.leaseUntil instanceof Date ? state.leaseUntil.toISOString() : null,
       leaseOwner: state?.leaseOwner ?? null,

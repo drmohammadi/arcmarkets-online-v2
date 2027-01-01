@@ -27,9 +27,9 @@
  */
 
 import { NextResponse } from 'next/server';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { ensurePoolReachable } from '@/lib/db/pool';
 import { selectMarketPayouts } from '@/lib/db/queries';
-import { getIndexerConfig } from '@/lib/indexer/config';
 
 /** `pg` speaks TCP, which the edge runtime has no sockets for. */
 export const runtime = 'nodejs';
@@ -53,14 +53,16 @@ function jsonWith(body: unknown, status: number, cache: string): NextResponse {
   return NextResponse.json(body, { status, headers: { 'Cache-Control': cache } });
 }
 
-export async function GET(): Promise<NextResponse> {
-  try {
-    // Inside the try: it throws when DATABASE_URL is unset, and never at module
-    // scope — `next build` imports this file.
-    const config = getIndexerConfig();
-    await ensurePoolReachable();
+export async function GET(request: Request): Promise<NextResponse> {
+  // Outside the try: a bad or unavailable network is an answer, not "no payouts".
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config } = resolved;
 
-    const rows = await selectMarketPayouts(config.chainId);
+  try {
+    await ensurePoolReachable(network);
+
+    const rows = await selectMarketPayouts(config.chainId, network);
 
     /*
      * Only RESOLVED markets with a non-zero sum are emitted. An unresolved
