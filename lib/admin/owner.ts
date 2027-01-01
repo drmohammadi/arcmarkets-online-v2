@@ -2,6 +2,7 @@ import { createPublicClient, http, getAddress } from 'viem';
 import { marketFactoryAbi } from '@/lib/abis';
 import { getDeployment } from '@/lib/contracts';
 import { getIndexerConfig } from '@/lib/indexer/config';
+import { DEFAULT_NETWORK_KEY, type NetworkKey } from '@/lib/networks';
 
 /**
  * Reads `MarketFactory.owner()` server-side, over the server-only RPC.
@@ -24,10 +25,14 @@ import { getIndexerConfig } from '@/lib/indexer/config';
  * Returns null when the deployment or the read is unavailable, and callers must
  * treat null as DENY rather than as "skip the check".
  */
-export async function readFactoryOwner(): Promise<string | null> {
+export async function readFactoryOwner(
+  network: NetworkKey = DEFAULT_NETWORK_KEY
+): Promise<string | null> {
   let config;
   try {
-    config = getIndexerConfig();
+    // The network's OWN chain id and RPC: the owner of the mainnet factory is
+    // read from mainnet, never inferred from testnet.
+    config = getIndexerConfig(network);
   } catch {
     return null;
   }

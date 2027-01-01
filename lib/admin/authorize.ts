@@ -1,5 +1,6 @@
 import { recoverMessageAddress, getAddress } from 'viem';
 import { consumeAdminNonce } from '@/lib/db/queries';
+import { DEFAULT_NETWORK_KEY, type NetworkKey } from '@/lib/networks';
 import { buildAdminMessage, type AdminMessageFields } from './message';
 import { readFactoryOwner } from './owner';
 
@@ -35,8 +36,16 @@ export type AuthorizeResult =
 export async function authorizeAdminWrite(args: {
   fields: AdminMessageFields;
   signature: string;
+  /**
+   * The network whose nonce store and factory owner decide this write. The
+   * signed message already binds `chainId`, so a signature cannot be replayed
+   * across networks; this makes the nonce AND the owner check come from that same
+   * network, so a testnet owner can never authorize a mainnet change.
+   */
+  network?: NetworkKey;
 }): Promise<AuthorizeResult> {
   const { fields, signature } = args;
+  const network = args.network ?? DEFAULT_NETWORK_KEY;
 
   if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{100,200}$/.test(signature)) {
     return { ok: false, status: 400, error: 'malformed signature' };
@@ -44,7 +53,7 @@ export async function authorizeAdminWrite(args: {
 
   let consumed: boolean;
   try {
-    consumed = await consumeAdminNonce(fields.nonce);
+    consumed = await consumeAdminNonce(fields.nonce, network);
   } catch {
     return { ok: false, status: 503, error: 'authorization store unavailable' };
   }
@@ -68,7 +77,7 @@ export async function authorizeAdminWrite(args: {
     return { ok: false, status: 401, error: 'signature could not be verified' };
   }
 
-  const owner = await readFactoryOwner();
+  const owner = await readFactoryOwner(network);
   if (owner === null) {
     // DENY, not skip. An unreadable owner means we cannot establish authority,
     // and "we could not check" must never behave like "the check passed".
