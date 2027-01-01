@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { getIndexerConfig } from '@/lib/indexer/config';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { withTx } from '@/lib/db/pool';
 import { setMarketDeleted } from '@/lib/db/queries';
 import { authorizeAdminWrite } from '@/lib/admin/authorize';
@@ -60,12 +60,12 @@ function originAllowed(request: Request): boolean {
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
-  let config;
-  try {
-    config = getIndexerConfig();
-  } catch {
-    return jsonWith({ error: 'admin actions are not configured on this deployment' }, 503);
-  }
+  // The network comes from the query string and is resolved against server
+  // config. The chain id signed into the message is that network's, so a
+  // signature made for testnet can never be accepted for mainnet.
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network, config } = resolved;
 
   if (!originAllowed(request)) return jsonWith({ error: 'cross-origin request refused' }, 403);
 
@@ -130,7 +130,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     expiresAt: raw.expiresAt,
   };
 
-  const auth = await authorizeAdminWrite({ fields, signature: raw.signature });
+  const auth = await authorizeAdminWrite({ fields, signature: raw.signature, network });
   if (!auth.ok) return jsonWith({ error: auth.error }, auth.status);
 
   // The digest, not the signature: enough to identify the request that caused a
@@ -147,7 +147,8 @@ export async function POST(request: Request): Promise<NextResponse> {
         actor: auth.actor,
         nonce: raw.nonce as string,
         sigDigest,
-      })
+      }),
+      network
     );
     return jsonWith({ updated: written, deleted: raw.deleted, questionIds: ids }, 200);
   } catch (err) {
