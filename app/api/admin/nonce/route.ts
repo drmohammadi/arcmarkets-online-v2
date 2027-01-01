@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { getIndexerConfig } from '@/lib/indexer/config';
+import { resolveRouteNetwork } from '@/lib/api/network';
 import { issueAdminNonce } from '@/lib/db/queries';
 
 /**
@@ -28,14 +28,13 @@ function jsonWith(body: unknown, status: number): NextResponse {
   return res;
 }
 
-export async function GET(): Promise<NextResponse> {
-  // Inside the handler, never at module scope: it throws without DATABASE_URL,
-  // and `next build` imports this file.
-  try {
-    getIndexerConfig();
-  } catch {
-    return jsonWith({ error: 'admin actions are not configured on this deployment' }, 503);
-  }
+export async function GET(request: Request): Promise<NextResponse> {
+  // The nonce must be issued from the SAME network's database that the write
+  // route will consume it from; a nonce minted on testnet cannot authorize a
+  // mainnet write because it does not exist in the mainnet database.
+  const resolved = resolveRouteNetwork(request);
+  if (!resolved.ok) return resolved.response;
+  const { network } = resolved;
 
   // 32 bytes of CSPRNG. Lowercase hex, matching the format `buildAdminMessage`
   // validates, so a nonce this route issues can never be rejected as malformed
@@ -43,7 +42,7 @@ export async function GET(): Promise<NextResponse> {
   const nonce = randomBytes(32).toString('hex');
 
   try {
-    const expiresAt = await issueAdminNonce(nonce, TTL_SECONDS);
+    const expiresAt = await issueAdminNonce(nonce, TTL_SECONDS, network);
     return jsonWith({ nonce, expiresAt: expiresAt.toISOString() }, 200);
   } catch (err) {
     console.error(
